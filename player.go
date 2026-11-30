@@ -95,7 +95,9 @@ var observedProperties = []observedProp{
 	{propAudioDelay, "audio-delay", mpv.FormatDouble},
 	{propSubScale, "sub-scale", mpv.FormatDouble},
 	{propSubPos, "sub-pos", mpv.FormatDouble},
-	{propVideoRotate, "video-rotate", mpv.FormatString},
+	// Keep receiving invalidations when rapid changes return to the last
+	// observed value. SetVideoRotate also writes the snapshot synchronously.
+	{propVideoRotate, "video-rotate", mpv.FormatNone},
 	{propPanscan, "panscan", mpv.FormatDouble},
 	{propSeekable, "seekable", mpv.FormatFlag},
 }
@@ -1199,6 +1201,11 @@ func durationFromSeconds(sec float64) time.Duration {
 }
 
 func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
+	if id == propVideoRotate {
+		p.refreshVideoRotate()
+		return
+	}
+
 	changed := false
 	tracksChanged := false
 	eofReached := false
@@ -1366,11 +1373,6 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 			p.snap.SubPos = int(math.Round(*(*float64)(ep.Data)))
 			changed = true
 		}
-	case propVideoRotate:
-		if hasStr {
-			p.snap.VideoRotate = parseRotate(mpv.GoString(*(*unsafe.Pointer)(ep.Data)))
-			changed = true
-		}
 	case propPanscan:
 		if hasDouble {
 			p.snap.Panscan = *(*float64)(ep.Data)
@@ -1390,6 +1392,27 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 	}
 	if eofReached && p.opts.OnEndFile != nil && !p.closing.Load() {
 		p.opts.OnEndFile(nil)
+	}
+}
+
+func (p *Player) refreshVideoRotate() {
+	changed := false
+	// Read and publish under the same command lock as SetVideoRotate so a
+	// queued notification cannot overwrite a newer rotation.
+	err := p.withCommand(func() error {
+		raw, err := p.client.GetPropertyString("video-rotate")
+		if err != nil {
+			return err
+		}
+		deg := parseRotate(raw)
+		p.mu.Lock()
+		changed = p.snap.VideoRotate != deg
+		p.snap.VideoRotate = deg
+		p.mu.Unlock()
+		return nil
+	})
+	if err == nil && changed {
+		p.notifyUI()
 	}
 }
 

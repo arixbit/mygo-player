@@ -181,6 +181,33 @@ func TestTuningVideoRotate(t *testing.T) {
 	waitFor(t, 3*time.Second, "observed video-rotate", func() bool { return p.Snapshot().VideoRotate == 180 })
 }
 
+func TestVideoRotateCoalescedPropertyChanges(t *testing.T) {
+	ffmpeg := requireLibMPVAndFFmpeg(t)
+	clip := genClip(t, ffmpeg, "wide.mkv", clipSpec{dur: 3, w: 240, h: 120})
+	p := newTestPlayer(t, Options{})
+	if err := p.Open(clip, OpenOptions{Paused: true}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 8*time.Second, "loaded", func() bool { return p.Snapshot().State == StatePaused })
+	if err := p.SetPropertyString("video-rotate", "180"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 3*time.Second, "initial video-rotate", func() bool { return p.Snapshot().VideoRotate == 180 })
+
+	// Apply both writes in one libmpv command batch so the observer only
+	// sees the final angle. Mirror the interim angle as SetVideoRotate would.
+	err := p.tune(func() error {
+		return p.client.CommandString("set video-rotate 0; set video-rotate 180")
+	}, func(s *Snapshot) { s.VideoRotate = 0 }, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := p.GetPropertyString("video-rotate"); err != nil || raw != "180" {
+		t.Fatalf("mpv video-rotate = %q, %v; want 180", raw, err)
+	}
+	waitFor(t, 3*time.Second, "latest video-rotate", func() bool { return p.Snapshot().VideoRotate == 180 })
+}
+
 func TestTuningPanscanFillsSquareView(t *testing.T) {
 	ffmpeg := requireLibMPVAndFFmpeg(t)
 	// 2:1 solid red video inside a 120x120 View: letterboxed by default
