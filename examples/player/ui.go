@@ -16,6 +16,7 @@ var (
 	hudText     = ui.RGB(245, 245, 247)
 	hudMuted    = ui.RGBA(235, 235, 245, 0.62)
 	hudTrack    = ui.RGBA(255, 255, 255, 0.24)
+	hudCache    = ui.RGBA(255, 255, 255, 0.42)
 	hudHover    = ui.RGBA(255, 255, 255, 0.12)
 	hudPressed  = ui.RGBA(255, 255, 255, 0.2)
 	hudHairline = ui.RGBA(255, 255, 255, 0.1)

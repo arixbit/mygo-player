@@ -34,6 +34,14 @@ type frameRenderer interface {
 	Close()
 }
 
+type colorSpaceSetter interface {
+	SetColorSpace(matrix ui.YUVMatrix, known, fullRange bool)
+}
+
+type maxSWDimSetter interface {
+	SetMaxSWRenderDim(maxDim int)
+}
+
 // Property observation userdata tokens.
 const (
 	propPause uint64 = iota + 1
@@ -50,6 +58,8 @@ const (
 	propAID
 	propSID
 	propSubVisibility
+	propSecondarySID
+	propSecondarySubVis
 	propTrackListCount
 	propMediaTitle
 	propSubDelay
@@ -59,13 +69,22 @@ const (
 	propVideoRotate
 	propPanscan
 	propSeekable
+	propChapter
+	propChapterListCount
+	propCacheDuration
+	propColorMatrix
+	propColorLevels
 )
 
 // posNotifyInterval throttles OnStateChange/Invalidate notifications caused
-// solely by time-pos updates. Snapshot().Position is still updated on every
-// libmpv time-pos event; state changes and seeks notify immediately, and a
-// throttled trailing update is always flushed so the last position is shown.
+// solely by time-pos or cache updates. Snapshot().Position is still updated on
+// every libmpv time-pos event; state changes and seeks notify immediately, and
+// a throttled trailing update is always flushed so the last position is shown.
 const posNotifyInterval = 100 * time.Millisecond
+
+const cacheRangesRefreshInterval = 250 * time.Millisecond
+
+const defaultReconnectLavfOpts = "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5"
 
 type observedProp struct {
 	id     uint64
@@ -89,6 +108,8 @@ var observedProperties = []observedProp{
 	{propAID, "aid", mpv.FormatString},
 	{propSID, "sid", mpv.FormatString},
 	{propSubVisibility, "sub-visibility", mpv.FormatFlag},
+	{propSecondarySID, "secondary-sid", mpv.FormatString},
+	{propSecondarySubVis, "secondary-sub-visibility", mpv.FormatFlag},
 	{propTrackListCount, "track-list/count", mpv.FormatInt64},
 	{propMediaTitle, "media-title", mpv.FormatString},
 	{propSubDelay, "sub-delay", mpv.FormatDouble},
@@ -100,6 +121,11 @@ var observedProperties = []observedProp{
 	{propVideoRotate, "video-rotate", mpv.FormatNone},
 	{propPanscan, "panscan", mpv.FormatDouble},
 	{propSeekable, "seekable", mpv.FormatFlag},
+	{propChapter, "chapter", mpv.FormatInt64},
+	{propChapterListCount, "chapter-list/count", mpv.FormatInt64},
+	{propCacheDuration, "demuxer-cache-duration", mpv.FormatDouble},
+	{propColorMatrix, "video-out-params/colormatrix", mpv.FormatString},
+	{propColorLevels, "video-out-params/colorlevels", mpv.FormatString},
 }
 
 // Player manages a libmpv playback instance rendered into MyGo's native UI
@@ -115,7 +141,10 @@ type Player struct {
 	defaultUA       string
 	defaultReferrer string
 
-	keepOpen bool
+	keepOpen         bool
+	networkReconnect bool
+	customLavfOpts   bool
+	power            *powerGuard
 
 	cmdMu      sync.Mutex // serializes open/close/option mutation with mpv
 	closing    atomic.Bool
@@ -129,16 +158,19 @@ type Player struct {
 	destroyOnce  sync.Once
 	eventGID     atomic.Uint64 // goroutine ID of eventLoop
 
-	// time-pos notification throttling (see posNotifyInterval).
-	lastNotify atomic.Int64 // UnixNano of the last notifyUI
-	posForce   atomic.Bool  // next time-pos notifies immediately (seek/open)
-	posPending atomic.Bool  // a throttled time-pos update awaits flushing
+	// time-pos and cache notification throttling (see posNotifyInterval).
+	lastNotify       atomic.Int64 // UnixNano of the last notifyUI
+	lastCacheRefresh atomic.Int64 // UnixNano of the last demuxer-cache-state query
+	posForce         atomic.Bool  // next time-pos notifies immediately (seek/open)
+	posPending       atomic.Bool  // a throttled time-pos update awaits flushing
 
-	mu          sync.RWMutex
-	snap        Snapshot
-	fileLoaded  bool
-	eofNotified bool // OnEndFile already delivered for the current file's EOF
-	invalidate  func()
+	mu             sync.RWMutex
+	snap           Snapshot
+	fileLoaded     bool
+	eofNotified    bool // OnEndFile already delivered for the current file's EOF
+	colorMatrixStr string
+	colorLevelsStr string
+	invalidate     func()
 }
 
 // New creates and initializes a libmpv Player integrated with MyGo's UI.
@@ -165,6 +197,18 @@ func New(opts ...Options) (*Player, error) {
 	if opt.KeepOpen != nil {
 		keepOpen = *opt.KeepOpen
 	}
+	networkReconnect := true
+	if opt.NetworkReconnect != nil {
+		networkReconnect = *opt.NetworkReconnect
+	}
+	preventSleep := true
+	if opt.PreventSleep != nil {
+		preventSleep = *opt.PreventSleep
+	}
+	pauseOnLock := true
+	if opt.PauseOnLockScreen != nil {
+		pauseOnLock = *opt.PauseOnLockScreen
+	}
 	hwdec := opt.HWDec
 	if hwdec == "" {
 		hwdec = defaultHWDec()
@@ -174,6 +218,10 @@ func New(opts ...Options) (*Player, error) {
 	vol := opt.Volume
 	if vol <= 0 {
 		vol = 100
+	}
+	subCodepage := strings.TrimSpace(opt.SubtitleCodepage)
+	if subCodepage == "" {
+		subCodepage = "auto"
 	}
 
 	baseOpts := [][2]string{
@@ -185,6 +233,8 @@ func New(opts ...Options) (*Player, error) {
 		{"input-default-bindings", "no"},
 		{"input-vo-keyboard", "no"},
 		{"sub-auto", "fuzzy"},
+		{"sub-codepage", subCodepage},
+		{"audio-pitch-correction", "yes"},
 		{"hwdec", string(hwdec)},
 		{"volume", strconv.FormatFloat(vol, 'f', 2, 64)},
 	}
@@ -198,6 +248,12 @@ func New(opts ...Options) (*Player, error) {
 	}
 	if opt.Loop {
 		baseOpts = append(baseOpts, [2]string{"loop-file", "inf"})
+	}
+	if langs := joinLangList(opt.PreferredAudioLangs); langs != "" {
+		baseOpts = append(baseOpts, [2]string{"alang", langs})
+	}
+	if langs := joinLangList(opt.PreferredSubLangs); langs != "" {
+		baseOpts = append(baseOpts, [2]string{"slang", langs})
 	}
 	ao := opt.AudioOutput
 	if ao == "" {
@@ -214,19 +270,24 @@ func New(opts ...Options) (*Player, error) {
 
 	// Best-effort disable built-in Lua script options when libmpv is built with
 	// Lua enabled; minimal Lua-less libmpv builds return ErrOptionNotFound.
-	for _, kv := range [][2]string{{"osc", "no"}, {"ytdl", "no"}} {
-		if err := client.SetOptionString(kv[0], kv[1]); err != nil {
-			var mpvErr *mpv.Error
-			if !errors.As(err, &mpvErr) || mpvErr.Code != mpv.ErrOptionNotFound {
-				return nil, fmt.Errorf("player: set option %s=%s: %w", kv[0], kv[1], err)
-			}
-		}
+	if err := setBestEffortOptions(client, [][2]string{{"osc", "no"}, {"ytdl", "no"}}); err != nil {
+		return nil, err
+	}
+
+	// Apply video quality / HDR tone-mapping preset (GPU-only options are
+	// ignored cleanly on GL-less builds, and ExtraOptions below can override).
+	if err := applyQualityProfile(client, opt.Quality); err != nil {
+		return nil, err
 	}
 
 	// Apply extra options sorted for deterministic ordering.
+	customLavfOpts := false
 	if len(opt.ExtraOptions) > 0 {
 		keys := slices.Sorted(maps.Keys(opt.ExtraOptions))
 		for _, k := range keys {
+			if k == "stream-lavf-o" {
+				customLavfOpts = true
+			}
 			if err := client.SetOptionString(k, opt.ExtraOptions[k]); err != nil {
 				return nil, fmt.Errorf("player: set extra option %s: %w", k, err)
 			}
@@ -244,22 +305,26 @@ func New(opts ...Options) (*Player, error) {
 	}
 
 	p := &Player{
-		client:          client,
-		opts:            opt,
-		keepOpen:        keepOpen,
-		releaseReady:    make(chan struct{}),
-		defaultHeaders:  maps.Clone(opt.HTTPHeaders),
-		defaultUA:       opt.UserAgent,
-		defaultReferrer: opt.Referrer,
-		eventDone:       make(chan struct{}),
+		client:           client,
+		opts:             opt,
+		keepOpen:         keepOpen,
+		networkReconnect: networkReconnect,
+		customLavfOpts:   customLavfOpts,
+		releaseReady:     make(chan struct{}),
+		defaultHeaders:   maps.Clone(opt.HTTPHeaders),
+		defaultUA:        opt.UserAgent,
+		defaultReferrer:  opt.Referrer,
+		eventDone:        make(chan struct{}),
 		snap: Snapshot{
-			State:      StateIdle,
-			Volume:     vol,
-			Muted:      opt.StartMuted,
-			Speed:      1.0,
-			SubVisible: true,
-			SubScale:   1.0,
-			SubPos:     100,
+			State:               StateIdle,
+			Volume:              vol,
+			Muted:               opt.StartMuted,
+			Speed:               1.0,
+			SubVisible:          true,
+			SecondarySubVisible: true,
+			SubScale:            1.0,
+			SubPos:              100,
+			Chapter:             -1,
 		},
 	}
 
@@ -269,6 +334,11 @@ func New(opts ...Options) (*Player, error) {
 	}
 	p.tex = tex
 	p.renderer = renderer
+	if opt.MaxSWRenderDim != 0 {
+		if capSetter, ok := renderer.(maxSWDimSetter); ok {
+			capSetter.SetMaxSWRenderDim(opt.MaxSWRenderDim)
+		}
+	}
 
 	if err := p.applyHTTPConfig(p.defaultHeaders, p.defaultUA, p.defaultReferrer); err != nil {
 		renderer.Close()
@@ -279,6 +349,8 @@ func New(opts ...Options) (*Player, error) {
 		renderer.Close()
 		return nil, err
 	}
+
+	p.power = newPowerGuard(defaultPowerHooks, preventSleep, pauseOnLock, p.pauseIfPlaying)
 
 	ok = true
 	go p.eventLoop()
@@ -332,6 +404,19 @@ func (p *Player) SetRenderSize(width, height int) {
 	p.renderer.SetViewportSize(width, height)
 }
 
+// SetMaxSWRenderDim updates the longest-side pixel cap used by software
+// renderers (Windows/Linux) while preserving exact viewport aspect ratio.
+// 0 uses the automatic cap max(video longest side, 1920); >0 sets an explicit
+// pixel limit; <0 disables capping. It is a no-op on GPU-rendered platforms.
+func (p *Player) SetMaxSWRenderDim(maxDim int) {
+	if p == nil || p.closed.Load() || p.renderer == nil {
+		return
+	}
+	if capSetter, ok := p.renderer.(maxSWDimSetter); ok {
+		capSetter.SetMaxSWRenderDim(maxDim)
+	}
+}
+
 // FramesRendered returns the total number of video frames rendered since creation.
 func (p *Player) FramesRendered() uint64 {
 	if p == nil || p.renderer == nil {
@@ -340,12 +425,19 @@ func (p *Player) FramesRendered() uint64 {
 	return p.renderer.FramesRendered()
 }
 
-// Snapshot returns a consistent copy of the player's current playback state and tracks.
+// Snapshot returns a consistent copy of the player's current playback state,
+// tracks, chapters, and buffered cache ranges.
 func (p *Player) Snapshot() Snapshot {
 	p.mu.RLock()
 	s := p.snap
 	if len(s.Tracks) > 0 {
 		s.Tracks = slices.Clone(s.Tracks)
+	}
+	if len(s.Chapters) > 0 {
+		s.Chapters = slices.Clone(s.Chapters)
+	}
+	if len(s.CachedRanges) > 0 {
+		s.CachedRanges = slices.Clone(s.CachedRanges)
 	}
 	p.mu.RUnlock()
 	return s
@@ -395,6 +487,13 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 	}
 	if err := p.applyHTTPConfig(headers, ua, ref); err != nil {
 		return false, err
+	}
+	if p.networkReconnect && !p.customLavfOpts {
+		if isHTTPURL(target) {
+			_ = p.client.SetPropertyString("stream-lavf-o", defaultReconnectLavfOpts)
+		} else {
+			_ = p.client.SetPropertyString("stream-lavf-o", "")
+		}
 	}
 
 	if err := p.client.SetPropertyFlag("pause", opt.Paused); err != nil {
@@ -446,8 +545,15 @@ func (p *Player) resetMediaLocked() {
 	p.snap.VideoHeight = 0
 	p.snap.AudioTrackID = 0
 	p.snap.SubTrackID = 0
+	p.snap.SecondarySubTrackID = 0
 	p.snap.Tracks = nil
+	p.snap.Chapter = -1
+	p.snap.Chapters = nil
+	p.snap.CacheDuration = 0
+	p.snap.CachedRanges = nil
 	p.snap.Err = nil
+	p.colorMatrixStr = ""
+	p.colorLevelsStr = ""
 }
 
 // Play starts or resumes playback. If playback reached EOF it restarts from
@@ -530,14 +636,48 @@ func (p *Player) Stop() error {
 	})
 }
 
-// Seek seeks to an absolute playback timestamp.
+// Seek seeks to an exact absolute playback timestamp. For responsive scrubbing
+// while a seek bar is dragged, call SeekFast during the drag and Seek on release.
 func (p *Player) Seek(pos time.Duration) error {
 	return p.positionCommand("seek", strconv.FormatFloat(max(pos, 0).Seconds(), 'f', 3, 64), "absolute+exact")
+}
+
+// SeekFast seeks to the nearest keyframe at pos ("absolute+keyframes"),
+// avoiding full-GOP decoding stalls during interactive timeline scrubbing.
+// Pair with Seek(pos) when the user releases the scrubber to land accurately.
+func (p *Player) SeekFast(pos time.Duration) error {
+	return p.positionCommand("seek", strconv.FormatFloat(max(pos, 0).Seconds(), 'f', 3, 64), "absolute+keyframes")
 }
 
 // SeekRelative seeks forward (positive) or backward (negative) by delta.
 func (p *Player) SeekRelative(delta time.Duration) error {
 	return p.positionCommand("seek", strconv.FormatFloat(delta.Seconds(), 'f', 3, 64), "relative")
+}
+
+// Chapters returns all chapters reported by libmpv for the current file.
+func (p *Player) Chapters() []Chapter {
+	return p.Snapshot().Chapters
+}
+
+// SeekChapter jumps to the zero-based chapter index in the current media.
+func (p *Player) SeekChapter(index int) error {
+	if index < 0 {
+		return fmt.Errorf("player: chapter index %d must be >= 0", index)
+	}
+	return p.withCommand(func() error {
+		p.posForce.Store(true)
+		return p.client.SetPropertyInt64("chapter", int64(index))
+	})
+}
+
+// NextChapter advances to the next chapter in the current media.
+func (p *Player) NextChapter() error {
+	return p.positionCommand("add", "chapter", "1")
+}
+
+// PrevChapter jumps to the previous chapter in the current media.
+func (p *Player) PrevChapter() error {
+	return p.positionCommand("add", "chapter", "-1")
 }
 
 // SetVolume sets playback volume (typically 0..100).
@@ -654,6 +794,60 @@ func (p *Player) SetSubtitleVisible(visible bool) error {
 		p.renderer.RequestRedraw()
 		return nil
 	})
+}
+
+// SelectSecondarySubtitleTrack enables a second simultaneous subtitle track
+// (displayed at the top of the frame, useful for bilingual subtitles) and
+// ensures secondary subtitle visibility is enabled.
+func (p *Player) SelectSecondarySubtitleTrack(id int64) error {
+	return p.changeTracks(func() error {
+		if err := p.client.SetPropertyInt64("secondary-sid", id); err != nil {
+			return err
+		}
+		_ = p.client.SetPropertyFlag("secondary-sub-visibility", true)
+		return nil
+	}, true)
+}
+
+// DisableSecondarySubtitleTrack turns off the secondary subtitle track
+// ("secondary-sid=no").
+func (p *Player) DisableSecondarySubtitleTrack() error {
+	return p.changeTracks(func() error { return p.client.SetPropertyString("secondary-sid", "no") }, true)
+}
+
+// SetSecondarySubtitleVisible toggles secondary subtitle rendering without
+// changing the selected secondary track.
+func (p *Player) SetSecondarySubtitleVisible(visible bool) error {
+	return p.withCommand(func() error {
+		if err := p.client.SetPropertyFlag("secondary-sub-visibility", visible); err != nil {
+			return err
+		}
+		p.renderer.RequestRedraw()
+		return nil
+	})
+}
+
+// SetPreferredAudioLangs sets ordered ISO 639 language codes used by libmpv
+// when automatically selecting an audio track (e.g. "jpn", "ja", "eng").
+func (p *Player) SetPreferredAudioLangs(langs ...string) error {
+	return p.SetPropertyString("alang", joinLangList(langs))
+}
+
+// SetPreferredSubLangs sets ordered ISO 639 language codes used by libmpv when
+// automatically selecting a subtitle track (e.g. "zh", "chs", "sc", "eng").
+func (p *Player) SetPreferredSubLangs(langs ...string) error {
+	return p.SetPropertyString("slang", joinLangList(langs))
+}
+
+// SetSubtitleCodepage sets the character encoding libmpv uses when decoding
+// non-UTF-8 external subtitles ("auto" for automatic uchardet detection, or an
+// explicit iconv charset such as "gb18030", "big5", or "shift_jis").
+func (p *Player) SetSubtitleCodepage(codepage string) error {
+	cp := strings.TrimSpace(codepage)
+	if cp == "" {
+		cp = "auto"
+	}
+	return p.SetPropertyString("sub-codepage", cp)
 }
 
 // AddSubtitleFile attaches an external subtitle file (SRT, ASS/SSA, WebVTT, SUP, etc.).
@@ -904,6 +1098,9 @@ func (p *Player) Close() error {
 
 	p.cmdMu.Lock()
 	p.closed.Store(true)
+	if p.power != nil {
+		p.power.close()
+	}
 	// Per libmpv contract: free render context BEFORE terminating mpv_handle.
 	if p.renderer != nil {
 		p.renderer.Close()
@@ -977,6 +1174,7 @@ func (p *Player) notifyUI() {
 	if p.closing.Load() {
 		return
 	}
+	p.syncPower()
 	p.mu.RLock()
 	inv := p.invalidate
 	onChange := p.opts.OnStateChange
@@ -986,6 +1184,35 @@ func (p *Player) notifyUI() {
 	}
 	if onChange != nil {
 		onChange()
+	}
+}
+
+func (p *Player) syncPower() {
+	if p.power == nil {
+		return
+	}
+	p.mu.RLock()
+	state := p.snap.State
+	hasVideo := p.snap.VideoWidth > 0 || hasVideoTrack(p.snap.Tracks)
+	p.mu.RUnlock()
+
+	mode := wakeNone
+	if state == StatePlaying && !p.closing.Load() {
+		if hasVideo {
+			mode = wakeDisplay
+		} else {
+			mode = wakeSystem
+		}
+	}
+	p.power.setWake(mode)
+}
+
+func (p *Player) pauseIfPlaying() {
+	if p.closing.Load() {
+		return
+	}
+	if p.Snapshot().State == StatePlaying {
+		_ = p.Pause()
 	}
 }
 
@@ -1134,6 +1361,8 @@ func (p *Player) eventLoop() {
 			p.recomputeStateLocked()
 			p.mu.Unlock()
 			p.refreshTracks()
+			p.refreshChapters()
+			p.refreshCacheRanges(true)
 			p.notifyUI()
 		case mpv.EventSeek, mpv.EventPlaybackRestart:
 			// Deliver the post-seek position without throttling.
@@ -1208,8 +1437,12 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 
 	changed := false
 	tracksChanged := false
+	chaptersChanged := false
+	cacheChanged := false
+	colorChanged := false
 	eofReached := false
 	var newW, newH int
+	var colorMatrixStr, colorLevelsStr string
 	isNone := ep.Format == mpv.FormatNone
 	hasDouble := ep.Format == mpv.FormatDouble && ep.Data != nil
 	hasFlag := ep.Format == mpv.FormatFlag && ep.Data != nil
@@ -1342,9 +1575,75 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 			p.snap.SubVisible = *(*int32)(ep.Data) != 0
 			changed = true
 		}
+	case propSecondarySID:
+		if hasStr {
+			p.snap.SecondarySubTrackID = parseTrackID(mpv.GoString(*(*unsafe.Pointer)(ep.Data)))
+			tracksChanged = true
+			changed = true
+		} else if isNone {
+			p.snap.SecondarySubTrackID = 0
+			changed = true
+		}
+	case propSecondarySubVis:
+		if hasFlag {
+			p.snap.SecondarySubVisible = *(*int32)(ep.Data) != 0
+			changed = true
+		}
 	case propTrackListCount:
 		tracksChanged = true
 		changed = true
+	case propChapter:
+		if hasInt {
+			ch := int(*(*int64)(ep.Data))
+			if ch < 0 {
+				ch = -1
+			}
+			if p.snap.Chapter != ch {
+				p.snap.Chapter = ch
+				changed = true
+			}
+		} else if isNone && p.snap.Chapter != -1 {
+			p.snap.Chapter = -1
+			changed = true
+		}
+	case propChapterListCount:
+		chaptersChanged = true
+		changed = true
+	case propCacheDuration:
+		if hasDouble && p.fileLoaded {
+			p.snap.CacheDuration = max(durationFromSeconds(*(*float64)(ep.Data)), 0)
+			cacheChanged = true
+			since := time.Duration(time.Now().UnixNano() - p.lastNotify.Load())
+			if since >= posNotifyInterval {
+				changed = true
+			} else {
+				p.posPending.Store(true)
+			}
+		} else if isNone && p.snap.CacheDuration != 0 {
+			p.snap.CacheDuration = 0
+			p.snap.CachedRanges = nil
+			changed = true
+		}
+	case propColorMatrix:
+		next := ""
+		if hasStr {
+			next = mpv.GoString(*(*unsafe.Pointer)(ep.Data))
+		}
+		if next != p.colorMatrixStr {
+			p.colorMatrixStr = next
+			colorMatrixStr, colorLevelsStr = p.colorMatrixStr, p.colorLevelsStr
+			colorChanged = true
+		}
+	case propColorLevels:
+		next := ""
+		if hasStr {
+			next = mpv.GoString(*(*unsafe.Pointer)(ep.Data))
+		}
+		if next != p.colorLevelsStr {
+			p.colorLevelsStr = next
+			colorMatrixStr, colorLevelsStr = p.colorMatrixStr, p.colorLevelsStr
+			colorChanged = true
+		}
 	case propMediaTitle:
 		if hasStr {
 			p.snap.MediaTitle = mpv.GoString(*(*unsafe.Pointer)(ep.Data))
@@ -1384,8 +1683,21 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 	if newW > 0 && newH > 0 {
 		p.renderer.SetVideoSize(newW, newH)
 	}
+	if colorChanged {
+		if cs, ok := p.renderer.(colorSpaceSetter); ok {
+			matrix, known := parseMPVColorMatrix(colorMatrixStr)
+			fullRange := parseMPVColorLevels(colorLevelsStr)
+			cs.SetColorSpace(matrix, known, fullRange)
+		}
+	}
 	if tracksChanged {
 		p.refreshTracks()
+	}
+	if chaptersChanged {
+		p.refreshChapters()
+	}
+	if cacheChanged {
+		p.refreshCacheRanges(false)
 	}
 	if changed {
 		p.notifyUI()
@@ -1452,14 +1764,34 @@ func (p *Player) refreshTracks() {
 		return
 	}
 	tracks := parseTrackList(raw)
-	var activeAudio, activeSub int64
-	for _, tr := range tracks {
-		if tr.Selected {
+	var activeAudio, activeSub, activeSecSub int64
+	if len(tracks) > 0 {
+		// Read explicit sid / secondary-sid so dual-subtitle selection never
+		// conflates the secondary track with the primary subtitle track, while
+		// still verifying the ID is actually selected in the loaded track-list.
+		var propSub, propSecSub int64
+		if s, err := p.client.GetPropertyString("sid"); err == nil {
+			propSub = parseTrackID(s)
+		}
+		if s, err := p.client.GetPropertyString("secondary-sid"); err == nil {
+			propSecSub = parseTrackID(s)
+		}
+		for _, tr := range tracks {
+			if !tr.Selected {
+				continue
+			}
 			switch tr.Type {
 			case TrackAudio:
 				activeAudio = tr.ID
 			case TrackSub:
-				activeSub = tr.ID
+				switch {
+				case propSecSub != 0 && tr.ID == propSecSub:
+					activeSecSub = tr.ID
+				case propSub != 0 && tr.ID == propSub:
+					activeSub = tr.ID
+				case activeSub == 0:
+					activeSub = tr.ID
+				}
 			}
 		}
 	}
@@ -1467,7 +1799,169 @@ func (p *Player) refreshTracks() {
 	p.snap.Tracks = tracks
 	p.snap.AudioTrackID = activeAudio
 	p.snap.SubTrackID = activeSub
+	p.snap.SecondarySubTrackID = activeSecSub
 	p.mu.Unlock()
+}
+
+func (p *Player) refreshChapters() {
+	raw, err := p.client.GetPropertyNode("chapter-list")
+	if err != nil {
+		return
+	}
+	chapters := parseChapters(raw)
+	cur := -1
+	if ch, err := p.client.GetPropertyInt64("chapter"); err == nil && ch >= 0 {
+		cur = int(ch)
+	}
+	p.mu.Lock()
+	p.snap.Chapters = chapters
+	if len(chapters) == 0 {
+		p.snap.Chapter = -1
+	} else {
+		p.snap.Chapter = cur
+	}
+	p.mu.Unlock()
+}
+
+func (p *Player) refreshCacheRanges(force bool) {
+	now := time.Now().UnixNano()
+	if !force {
+		prev := p.lastCacheRefresh.Load()
+		if time.Duration(now-prev) < cacheRangesRefreshInterval {
+			return
+		}
+	}
+	p.lastCacheRefresh.Store(now)
+
+	raw, err := p.client.GetPropertyNode("demuxer-cache-state")
+	if err != nil {
+		return
+	}
+	ranges := parseCacheRanges(raw)
+	p.mu.Lock()
+	p.snap.CachedRanges = ranges
+	p.mu.Unlock()
+}
+
+func setBestEffortOptions(client *mpv.Client, opts [][2]string) error {
+	for _, kv := range opts {
+		if err := client.SetOptionString(kv[0], kv[1]); err != nil {
+			var mpvErr *mpv.Error
+			if !errors.As(err, &mpvErr) || mpvErr.Code != mpv.ErrOptionNotFound {
+				return fmt.Errorf("player: set option %s=%s: %w", kv[0], kv[1], err)
+			}
+		}
+	}
+	return nil
+}
+
+func applyQualityProfile(client *mpv.Client, profile QualityProfile) error {
+	var opts [][2]string
+	switch profile {
+	case QualityDefault:
+		opts = [][2]string{
+			{"tone-mapping", "auto"},
+			{"hdr-compute-peak", "auto"},
+		}
+	case QualityFast:
+		opts = [][2]string{
+			{"scale", "bilinear"},
+			{"cscale", "bilinear"},
+			{"dscale", "bilinear"},
+			{"deband", "no"},
+			{"tone-mapping", "clip"},
+		}
+	case QualityBalanced:
+		opts = [][2]string{
+			{"scale", "spline36"},
+			{"cscale", "spline36"},
+			{"dscale", "mitchell"},
+			{"deband", "no"},
+			{"tone-mapping", "spline"},
+			{"hdr-compute-peak", "auto"},
+		}
+	case QualityHigh:
+		opts = [][2]string{
+			{"scale", "spline36"},
+			{"cscale", "spline36"},
+			{"dscale", "mitchell"},
+			{"deband", "yes"},
+			{"tone-mapping", "spline"},
+			{"hdr-compute-peak", "auto"},
+			{"icc-profile-auto", "yes"},
+		}
+	default:
+		return fmt.Errorf("player: unknown quality profile %q", profile)
+	}
+	return setBestEffortOptions(client, opts)
+}
+
+func joinLangList(langs []string) string {
+	var cleaned []string
+	for _, l := range langs {
+		if s := strings.TrimSpace(l); s != "" {
+			cleaned = append(cleaned, s)
+		}
+	}
+	return strings.Join(cleaned, ",")
+}
+
+func isHTTPURL(target string) bool {
+	lower := strings.ToLower(strings.TrimSpace(target))
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+func hasVideoTrack(tracks []Track) bool {
+	for _, t := range tracks {
+		if t.Type == TrackVideo {
+			return true
+		}
+	}
+	return false
+}
+
+func parseChapters(raw any) []Chapter {
+	items, ok := raw.([]any)
+	if !ok || len(items) == 0 {
+		return nil
+	}
+	out := make([]Chapter, 0, len(items))
+	for i, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		out = append(out, Chapter{
+			Index: i,
+			Title: asString(m["title"]),
+			Start: max(durationFromSeconds(asFloat64(m["time"])), 0),
+		})
+	}
+	return out
+}
+
+func parseCacheRanges(raw any) []CacheRange {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return nil
+	}
+	items, ok := m["seekable-ranges"].([]any)
+	if !ok || len(items) == 0 {
+		return nil
+	}
+	out := make([]CacheRange, 0, len(items))
+	for _, item := range items {
+		rm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		start := max(durationFromSeconds(asFloat64(rm["start"])), 0)
+		end := max(durationFromSeconds(asFloat64(rm["end"])), 0)
+		if end > start {
+			out = append(out, CacheRange{Start: start, End: end})
+		}
+	}
+	return out
 }
 
 func parseTrackList(raw any) []Track {

@@ -24,6 +24,7 @@ type libFuncs struct {
 	SetOption        func(ctx uintptr, name string, format int32, data unsafe.Pointer) int32  `ffi:"mpv_set_option"`
 	SetOptionString  func(ctx uintptr, name string, data string) int32                        `ffi:"mpv_set_option_string"`
 	Command          func(ctx uintptr, args **byte) int32                                     `ffi:"mpv_command"`
+	CommandNode      func(ctx uintptr, args *Node, result *Node) int32                        `ffi:"mpv_command_node"`
 	CommandAsync     func(ctx uintptr, replyUserdata uint64, args **byte) int32               `ffi:"mpv_command_async"`
 	CommandString    func(ctx uintptr, args string) int32                                     `ffi:"mpv_command_string"`
 	SetProperty      func(ctx uintptr, name string, format int32, data unsafe.Pointer) int32  `ffi:"mpv_set_property"`

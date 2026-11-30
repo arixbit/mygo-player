@@ -1,11 +1,14 @@
 package player
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 
 	"github.com/arixbit/mygo-player/internal/mpv"
 )
+
+const defaultSWAutoMaxDim = 1920
 
 type renderSize struct{ w, h int }
 
@@ -20,6 +23,7 @@ type renderWorker struct {
 	sizeMu      sync.Mutex
 	viewport    renderSize
 	video       renderSize
+	maxSWDim    int // 0 = auto (max(video, 1920)), >0 = explicit longest-side cap, <0 = uncapped
 	forceRedraw atomic.Bool
 	framesDrawn atomic.Uint64
 }
@@ -61,13 +65,54 @@ func (r *renderWorker) setSize(size *renderSize, w, h int) {
 	}
 }
 
+func (r *renderWorker) SetMaxSWRenderDim(maxDim int) {
+	r.sizeMu.Lock()
+	changed := r.maxSWDim != maxDim
+	r.maxSWDim = maxDim
+	r.sizeMu.Unlock()
+	if changed && r.software {
+		r.RequestRedraw()
+	}
+}
+
 func (r *renderWorker) targetSize() renderSize {
 	r.sizeMu.Lock()
-	defer r.sizeMu.Unlock()
-	if r.viewport.w > 0 && r.viewport.h > 0 {
-		return r.viewport
+	vp, vid, capDim := r.viewport, r.video, r.maxSWDim
+	r.sizeMu.Unlock()
+	if vp.w > 0 && vp.h > 0 {
+		if r.software {
+			return capSWRenderSize(vp, vid, capDim)
+		}
+		return vp
 	}
-	return r.video
+	if r.software {
+		return capSWRenderSize(vid, vid, capDim)
+	}
+	return vid
+}
+
+// capSWRenderSize caps software render dimensions to avoid wasting CPU
+// upscaling low-resolution videos to 4K/HiDPI viewports, while preserving the
+// exact viewport aspect ratio (so panscan and subtitle layout remain accurate).
+// maxDim == 0 applies the automatic cap max(video longest side, 1920); maxDim > 0
+// caps the longest side to maxDim; maxDim < 0 disables capping.
+func capSWRenderSize(target, video renderSize, maxDim int) renderSize {
+	if target.w <= 0 || target.h <= 0 || maxDim < 0 {
+		return target
+	}
+	limit := maxDim
+	if limit == 0 {
+		limit = max(max(video.w, video.h), defaultSWAutoMaxDim)
+	}
+	longest := max(target.w, target.h)
+	if longest <= limit {
+		return target
+	}
+	scale := float64(limit) / float64(longest)
+	w := int(math.Round(float64(target.w) * scale))
+	h := int(math.Round(float64(target.h) * scale))
+	w, h = normalizeSWDim(w, h)
+	return renderSize{w, h}
 }
 
 func (r *renderWorker) RequestRedraw() {

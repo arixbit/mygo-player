@@ -26,6 +26,82 @@ const (
 	HWDecNone HWDecMode = "no"
 )
 
+// QualityProfile selects a built-in video scaling and HDR tone-mapping preset.
+// GPU-only options (such as libplacebo scalers and debanding) are applied on a
+// best-effort basis so software-only libmpv builds ignore them cleanly.
+type QualityProfile string
+
+const (
+	// QualityDefault enables balanced defaults: audio pitch correction on
+	// speed changes, automatic HDR-to-SDR tone mapping, and automatic subtitle
+	// charset detection.
+	QualityDefault QualityProfile = ""
+	// QualityFast favors lower GPU/CPU load (bilinear scaling, no debanding).
+	QualityFast QualityProfile = "fast"
+	// QualityBalanced enables sharp spline36/mitchell scaling and spline HDR
+	// tone mapping with automatic peak detection.
+	QualityBalanced QualityProfile = "balanced"
+	// QualityHigh enables spline36/mitchell scaling, debanding, spline HDR
+	// tone mapping, and automatic display ICC color management where supported.
+	QualityHigh QualityProfile = "high"
+)
+
+// ScreenshotMode controls what layers Player.Screenshot captures.
+type ScreenshotMode string
+
+const (
+	// ScreenshotSubtitles captures the video frame with subtitles rendered on
+	// top (default).
+	ScreenshotSubtitles ScreenshotMode = "subtitles"
+	// ScreenshotVideo captures the raw video frame without subtitles or OSD.
+	ScreenshotVideo ScreenshotMode = "video"
+	// ScreenshotWindow captures the rendered viewport output including scaling,
+	// letterboxing, and subtitles.
+	ScreenshotWindow ScreenshotMode = "window"
+)
+
+// Chapter describes a named timeline marker reported by libmpv.
+type Chapter struct {
+	Index int
+	Title string
+	Start time.Duration
+}
+
+// CacheRange represents a contiguous buffered time span in the demuxer cache.
+type CacheRange struct {
+	Start time.Duration
+	End   time.Duration
+}
+
+// PlaybackStats holds on-demand technical telemetry queried via Player.Stats.
+type PlaybackStats struct {
+	FileFormat      string
+	VideoCodec      string
+	VideoWidth      int
+	VideoHeight     int
+	VideoFPS        float64
+	EstimatedFPS    float64
+	VideoBitrate    int64
+	PixelFormat     string
+	HWPixelFormat   string
+	HWDec           string
+	ColorMatrix     string
+	ColorPrimaries  string
+	ColorTransfer   string
+	ColorLevels     string
+	HDR             bool
+	AudioCodec      string
+	AudioChannels   int
+	AudioSampleRate int
+	AudioBitrate    int64
+	DroppedFrames   int64
+	DecoderDrops    int64
+	AVSync          time.Duration
+	CacheDuration   time.Duration
+	CacheBytes      int64
+	CacheSpeed      int64
+}
+
 // SubtitleFlag controls how AddSubtitleFile treats a newly added subtitle track.
 type SubtitleFlag string
 
@@ -106,6 +182,9 @@ type Options struct {
 	// HWDec configures hardware decoding. Defaults to HWDecAutoSafe on macOS
 	// and HWDecAutoCopy on Windows and Linux.
 	HWDec HWDecMode
+	// Quality selects a built-in scaling and HDR tone-mapping preset
+	// (QualityDefault, QualityFast, QualityBalanced, QualityHigh).
+	Quality QualityProfile
 	// KeepOpen keeps the last frame visible when playback reaches EOF.
 	// Defaults to true when KeepOpen is nil.
 	KeepOpen *bool
@@ -116,6 +195,32 @@ type Options struct {
 	StartMuted bool
 	// Loop loops the current file indefinitely when true.
 	Loop bool
+	// PreferredAudioLangs sets ordered ISO 639 language codes for automatic
+	// audio track selection (e.g. []string{"jpn", "ja", "eng"}).
+	PreferredAudioLangs []string
+	// PreferredSubLangs sets ordered ISO 639 language codes for automatic
+	// subtitle track selection (e.g. []string{"zh", "chs", "sc", "chi", "eng"}).
+	PreferredSubLangs []string
+	// SubtitleCodepage sets libmpv's subtitle charset ("auto" by default,
+	// which uses uchardet when built in; or explicit encodings like "gb18030").
+	SubtitleCodepage string
+	// NetworkReconnect automatically configures FFmpeg HTTP(S) reconnection
+	// (reconnect=1,reconnect_streamed=1,reconnect_delay_max=5) for HTTP/HTTPS
+	// URLs so brief network drops recover seamlessly. Defaults to true when nil.
+	NetworkReconnect *bool
+	// MaxSWRenderDim caps the longest rendered dimension (in pixels) for the
+	// software render path (Windows/Linux) while preserving exact viewport
+	// aspect ratio. 0 (default) applies an automatic cap of
+	// max(video longest side, 1920) to avoid wasting CPU upscaling SD/HD video
+	// onto 4K/HiDPI displays; >0 sets an explicit pixel cap; <0 disables capping.
+	MaxSWRenderDim int
+	// PreventSleep uses mygo.Power.KeepAwake while playback is active (keeping
+	// the display awake for video, or the system awake for audio-only media)
+	// when running inside a MyGo App. Defaults to true when nil.
+	PreventSleep *bool
+	// PauseOnLockScreen automatically pauses active playback when the screen
+	// locks or the system suspends (via mygo.Power). Defaults to true when nil.
+	PauseOnLockScreen *bool
 	// HTTPHeaders sets default HTTP headers sent for network streams.
 	HTTPHeaders map[string]string
 	// UserAgent sets the default HTTP User-Agent for network streams.
@@ -183,11 +288,17 @@ type Snapshot struct {
 	VideoHeight  int
 	CurrentHWDec string
 	MediaTitle   string
-	AudioTrackID int64
-	SubTrackID   int64
-	SubVisible   bool
-	Tracks       []Track
-	Err          error
+	AudioTrackID        int64
+	SubTrackID          int64
+	SubVisible          bool
+	SecondarySubTrackID int64
+	SecondarySubVisible bool
+	Tracks              []Track
+	Chapter             int
+	Chapters            []Chapter
+	CacheDuration       time.Duration
+	CachedRanges        []CacheRange
+	Err                 error
 
 	// SubDelay is the subtitle delay (see SetSubtitleDelay).
 	SubDelay time.Duration

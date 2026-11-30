@@ -57,7 +57,7 @@ jobs:
 
       - name: Install build toolchain
         run: |
-          brew install meson ninja pkg-config nasm autoconf automake libtool
+          brew install cmake meson ninja pkg-config nasm autoconf automake libtool
           python3 -m pip install --user --break-system-packages jinja2
 
       - name: Build self-contained LGPL 2.1+ libmpv.dylib
@@ -103,6 +103,7 @@ jobs:
           update: true
           install: >-
             mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-meson
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-pkgconf
@@ -180,6 +181,7 @@ jobs:
             mingw-w64-clang-aarch64-lld
             mingw-w64-clang-aarch64-llvm
             mingw-w64-clang-aarch64-libc++
+            mingw-w64-clang-aarch64-cmake
             mingw-w64-clang-aarch64-meson
             mingw-w64-clang-aarch64-ninja
             mingw-w64-clang-aarch64-pkgconf
@@ -267,6 +269,7 @@ jobs:
             tar \
             xz-utils \
             bzip2 \
+            cmake \
             meson \
             ninja-build \
             pkg-config \

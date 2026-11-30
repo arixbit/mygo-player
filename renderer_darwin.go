@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -41,12 +42,21 @@ const (
 	glFramebuffer          uint32 = 0x8D40
 	glColorAttachment0     uint32 = 0x8CE0
 	glFramebufferComplete  uint32 = 0x8CD5
+	glSyncGPUCommandsComplete uint32 = 0x9117
+	glSyncFlushCommandsBit    uint32 = 0x00000001
+	glWaitFailed              uint32 = 0x911D
 	kCFNumberSInt32Type    int64  = 3
 	kCVPixelFormatTypeBGRA int32  = 0x42475241 // 'BGRA'
 
 	// native.Texture retains pending + shown + 3 in-flight surfaces (= 5 max),
 	// so 6 slots guarantees a free IOSurfaceIsInUse == 0 slot in steady state.
 	surfacePoolCap = 6
+	// During rapid live window resizing, keep transient allocations small so
+	// intermediate pixel sizes do not churn 6 IOSurfaces/FBOs per drag frame.
+	transientPoolCap    = 3
+	resizeBurstWindow   = 150 * time.Millisecond
+	maxRetiredSlots     = 6
+	fenceWaitTimeoutNS  = uint64(2 * time.Second)
 )
 
 func defaultHWDec() HWDecMode { return HWDecAutoSafe }
@@ -77,7 +87,11 @@ var darwinGL struct {
 	glDeleteTextures         func(n int32, ids *uint32)
 	glBindTexture            func(target uint32, tex uint32)
 	glTexParameteri          func(target, pname uint32, param int32)
+	glFlush                  func()
 	glFinish                 func()
+	glFenceSync              func(condition, flags uint32) uintptr
+	glClientWaitSync         func(sync uintptr, flags uint32, timeout uint64) uint32
+	glDeleteSync             func(sync uintptr)
 	glGetString              func(name uint32) uintptr
 
 	cfNumberCreate     func(alloc uintptr, typ int64, val unsafe.Pointer) uintptr
@@ -195,6 +209,7 @@ func initDarwinGL() error {
 			{&darwinGL.glDeleteTextures, gl, "glDeleteTextures"},
 			{&darwinGL.glBindTexture, gl, "glBindTexture"},
 			{&darwinGL.glTexParameteri, gl, "glTexParameteri"},
+			{&darwinGL.glFlush, gl, "glFlush"},
 			{&darwinGL.glFinish, gl, "glFinish"},
 			{&darwinGL.glGetString, gl, "glGetString"},
 			{&darwinGL.cfNumberCreate, cf, "CFNumberCreate"},
@@ -209,6 +224,11 @@ func initDarwinGL() error {
 				return
 			}
 		}
+
+		// Optional OpenGL 3.2 fence sync primitives (fallback to glFinish if unavailable).
+		_ = reg(&darwinGL.glFenceSync, gl, "glFenceSync")
+		_ = reg(&darwinGL.glClientWaitSync, gl, "glClientWaitSync")
+		_ = reg(&darwinGL.glDeleteSync, gl, "glDeleteSync")
 
 		// One permanent callback shared across all mpv render contexts.
 		darwinGL.getProcAddrCB = purego.NewCallback(func(_ uintptr, namePtr uintptr) uintptr {
@@ -313,53 +333,22 @@ func (r *darwinRenderer) run(ready chan<- error) {
 		return
 	}
 
-	var pool []*surfaceSlot
-	var poolW, poolH int
-	var rrIdx int
-
-	destroyPool := func() {
-		for _, s := range pool {
-			destroySlot(s)
-		}
-		pool = nil
-		poolW, poolH = 0, 0
-		rrIdx = 0
-	}
+	pool := newSurfacePool(
+		func(w, h int) (*surfaceSlot, error) { return createSlot(cglCtx, w, h) },
+		destroySlot,
+		func(s *surfaceSlot) bool { return darwinGL.ioSurfaceIsInUse(s.surface) != 0 },
+	)
 	defer func() {
 		// Free mpv render context BEFORE destroying GL pool & CGL context.
 		rctx.Free()
-		destroyPool()
+		pool.destroyAll()
 	}()
 
 	rctx.SetUpdateCallback(r.signalWake)
 	ready <- nil
 
-	acquireSlot := func(w, h int) (*surfaceSlot, error) {
-		if poolW != w || poolH != h {
-			destroyPool()
-			poolW, poolH = w, h
-		}
-		for _, s := range pool {
-			if darwinGL.ioSurfaceIsInUse(s.surface) == 0 {
-				return s, nil
-			}
-		}
-		if len(pool) < surfacePoolCap {
-			s, err := createSlot(cglCtx, w, h)
-			if err != nil {
-				return nil, err
-			}
-			pool = append(pool, s)
-			return s, nil
-		}
-		// Fallback if all slots are unexpectedly still in use.
-		s := pool[rrIdx%len(pool)]
-		rrIdx++
-		return s, nil
-	}
-
 	r.renderFrames(rctx, func(w, h int, _ bool) bool {
-		slot, err := acquireSlot(w, h)
+		slot, err := pool.acquire(w, h, time.Now())
 		if err != nil {
 			return false
 		}
@@ -386,15 +375,138 @@ func (r *darwinRenderer) run(ready chan<- error) {
 			return false
 		}
 
-		// Finish OpenGL rendering so the IOSurface backing memory is fully
-		// synchronized before Metal or CPU (IOSurfaceLock) reads it.
-		darwinGL.glFinish()
+		// Synchronize just this frame's GL commands via a GLsync fence (falling
+		// back to glFinish if unavailable) so IOSurface backing memory is
+		// complete before Metal or CPU (IOSurfaceLock) reads it.
+		syncRenderedFrame()
 
 		// Present takes ownership of one CF reference to the IOSurfaceRef.
 		darwinGL.cfRetain(slot.surface)
 		r.tex.Present(slot.surface)
 		return true
 	}, nil)
+}
+
+func syncRenderedFrame() {
+	if darwinGL.glFenceSync != nil && darwinGL.glClientWaitSync != nil && darwinGL.glDeleteSync != nil {
+		if fence := darwinGL.glFenceSync(glSyncGPUCommandsComplete, 0); fence != 0 {
+			status := darwinGL.glClientWaitSync(fence, glSyncFlushCommandsBit, fenceWaitTimeoutNS)
+			darwinGL.glDeleteSync(fence)
+			if status != glWaitFailed {
+				return
+			}
+		}
+	}
+	darwinGL.glFinish()
+}
+
+// surfacePool manages IOSurface+FBO slots for darwinRenderer, caching the
+// previous size in standby (instant fullscreen <-> windowed reuse) and
+// limiting transient allocations during rapid live window resize bursts.
+type surfacePool struct {
+	create  func(w, h int) (*surfaceSlot, error)
+	destroy func(*surfaceSlot)
+	inUse   func(*surfaceSlot) bool
+
+	activeW, activeH   int
+	active             []*surfaceSlot
+	standbyW, standbyH int
+	standby            []*surfaceSlot
+	retired            []*surfaceSlot
+	rrIdx              int
+	lastResize         time.Time
+}
+
+func newSurfacePool(create func(w, h int) (*surfaceSlot, error), destroy func(*surfaceSlot), inUse func(*surfaceSlot) bool) *surfacePool {
+	return &surfacePool{create: create, destroy: destroy, inUse: inUse}
+}
+
+func (p *surfacePool) acquire(w, h int, now time.Time) (*surfaceSlot, error) {
+	p.reclaimRetired()
+
+	if p.activeW != w || p.activeH != h {
+		if p.standbyW == w && p.standbyH == h && len(p.standby) > 0 {
+			p.active, p.standby = p.standby, p.active
+			p.activeW, p.standbyW = p.standbyW, p.activeW
+			p.activeH, p.standbyH = p.standbyH, p.activeH
+		} else {
+			p.retireSlots(p.standby)
+			p.standby, p.standbyW, p.standbyH = nil, 0, 0
+			if len(p.active) > 0 {
+				p.standby, p.standbyW, p.standbyH = p.active, p.activeW, p.activeH
+			}
+			p.active, p.activeW, p.activeH = nil, w, h
+		}
+		p.rrIdx = 0
+		p.lastResize = now
+	}
+
+	for _, s := range p.active {
+		if !p.inUse(s) {
+			return s, nil
+		}
+	}
+
+	capLimit := surfacePoolCap
+	if !p.lastResize.IsZero() && now.Sub(p.lastResize) < resizeBurstWindow {
+		capLimit = transientPoolCap
+	}
+	if len(p.active) < capLimit {
+		s, err := p.create(w, h)
+		if err != nil {
+			return nil, err
+		}
+		p.active = append(p.active, s)
+		return s, nil
+	}
+
+	s := p.active[p.rrIdx%len(p.active)]
+	p.rrIdx++
+	return s, nil
+}
+
+func (p *surfacePool) retireSlots(slots []*surfaceSlot) {
+	for _, s := range slots {
+		if !p.inUse(s) {
+			p.destroy(s)
+		} else {
+			p.retired = append(p.retired, s)
+		}
+	}
+	for len(p.retired) > maxRetiredSlots {
+		p.destroy(p.retired[0])
+		p.retired = p.retired[1:]
+	}
+}
+
+func (p *surfacePool) reclaimRetired() {
+	if len(p.retired) == 0 {
+		return
+	}
+	kept := p.retired[:0]
+	for _, s := range p.retired {
+		if !p.inUse(s) {
+			p.destroy(s)
+		} else {
+			kept = append(kept, s)
+		}
+	}
+	p.retired = kept
+}
+
+func (p *surfacePool) destroyAll() {
+	for _, s := range p.active {
+		p.destroy(s)
+	}
+	for _, s := range p.standby {
+		p.destroy(s)
+	}
+	for _, s := range p.retired {
+		p.destroy(s)
+	}
+	p.active, p.standby, p.retired = nil, nil, nil
+	p.activeW, p.activeH, p.standbyW, p.standbyH = 0, 0, 0, 0
+	p.rrIdx = 0
 }
 
 func createCGLContext() (uintptr, bool, error) {

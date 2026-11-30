@@ -148,6 +148,7 @@ func clientCalls(c *Client) map[string]error {
 	out["SetOptionString"] = c.SetOptionString("pause", "yes")
 	out["SetOptionFlag"] = c.SetOptionFlag("pause", true)
 	out["Command"] = c.Command("set", "pause", "no")
+	_, out["CommandNode"] = c.CommandNode("set", "pause", "no")
 	out["CommandAsync"] = c.CommandAsync(1, "set", "pause", "no")
 	out["CommandString"] = c.CommandString("set pause no")
 	out["SetPropertyString"] = c.SetPropertyString("pause", "no")
@@ -254,6 +255,9 @@ func TestSafetyRealClientLifecycleAndUseAfterDestroy(t *testing.T) {
 	}
 	if err := c.Command("set", "pause", "yes"); err != nil {
 		t.Fatalf("Command: %v", err)
+	}
+	if got, err := c.CommandNode("expand-text", "${pause}"); err != nil || got != "yes" {
+		t.Fatalf("CommandNode(expand-text) = %#v, %v; want %q", got, err, "yes")
 	}
 	if err := c.Command("no-such-command-xyz"); err == nil {
 		t.Fatal("Command(unknown) succeeded")

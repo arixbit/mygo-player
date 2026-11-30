@@ -120,6 +120,27 @@ func (c *Client) Command(args ...string) error {
 	return err
 }
 
+// CommandNode executes an mpv command synchronously and decodes its structured
+// mpv_node result (for commands such as screenshot-raw).
+func (c *Client) CommandNode(args ...string) (any, error) {
+	h, err := c.ptr("command_node")
+	if err != nil {
+		return nil, err
+	}
+	root, list, nodes, bufs := buildStringArrayNode(args)
+	var result Node
+	err = checkErr("command_node", fns.CommandNode(h, &root, &result))
+	runtime.KeepAlive(bufs)
+	runtime.KeepAlive(nodes)
+	runtime.KeepAlive(list)
+	runtime.KeepAlive(&root)
+	if err != nil {
+		return nil, err
+	}
+	defer fns.FreeNodeContents(&result)
+	return decodeNode(result), nil
+}
+
 // CommandAsync executes an mpv command asynchronously.
 func (c *Client) CommandAsync(replyUserdata uint64, args ...string) error {
 	h, err := c.ptr("command_async")
@@ -190,6 +211,16 @@ func (c *Client) SetPropertyStringList(name string, items []string) error {
 	if err != nil {
 		return err
 	}
+	root, list, nodes, bufs := buildStringArrayNode(items)
+	err = checkErr(op, fns.SetProperty(h, name, int32(FormatNode), unsafe.Pointer(&root)))
+	runtime.KeepAlive(bufs)
+	runtime.KeepAlive(nodes)
+	runtime.KeepAlive(list)
+	runtime.KeepAlive(&root)
+	return err
+}
+
+func buildStringArrayNode(items []string) (Node, *NodeList, []Node, [][]byte) {
 	bufs := make([][]byte, len(items))
 	nodes := make([]Node, len(items))
 	for i, s := range items {
@@ -205,20 +236,15 @@ func (c *Client) SetPropertyStringList(name string, items []string) error {
 	if len(nodes) > 0 {
 		valuesPtr = &nodes[0]
 	}
-	list := NodeList{
+	list := &NodeList{
 		Num:    int32(len(nodes)),
 		Values: valuesPtr,
 	}
 	root := Node{
-		U:      uint64(uintptr(unsafe.Pointer(&list))),
+		U:      uint64(uintptr(unsafe.Pointer(list))),
 		Format: FormatNodeArray,
 	}
-	err = checkErr(op, fns.SetProperty(h, name, int32(FormatNode), unsafe.Pointer(&root)))
-	runtime.KeepAlive(bufs)
-	runtime.KeepAlive(nodes)
-	runtime.KeepAlive(&list)
-	runtime.KeepAlive(&root)
-	return err
+	return root, list, nodes, bufs
 }
 
 // GetPropertyString reads a property as a string.

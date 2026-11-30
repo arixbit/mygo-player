@@ -42,6 +42,7 @@ type mediaPlayer interface {
 	Pause() error
 	TogglePause() error
 	Seek(pos time.Duration) error
+	SeekFast(pos time.Duration) error
 	SeekRelative(delta time.Duration) error
 	SetVolume(v float64) error
 	SetMuted(muted bool) error
@@ -411,6 +412,10 @@ func (a *demoApp) skip(s player.Snapshot, d time.Duration) {
 
 func (a *demoApp) seek(pos float64) {
 	a.run("seek", func() error { return a.p.Seek(secs(pos)) }, nil)
+}
+
+func (a *demoApp) seekFast(pos float64) {
+	a.run("seek", func() error { return a.p.SeekFast(secs(pos)) }, nil)
 }
 
 // volume is the volume to show: the one last set until playback reports

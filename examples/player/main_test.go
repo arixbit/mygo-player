@@ -19,15 +19,17 @@ import (
 // fakePlayer stands in for *player.Player so the example's interface can be
 // exercised headlessly, without libmpv.
 type fakePlayer struct {
-	snap     player.Snapshot
-	opened   []string
-	openSubs [][]string
-	added    []string
-	seeks    []time.Duration
-	subPos   int
-	openErr  error
-	addErr   error
-	nAudio   int
+	snap       player.Snapshot
+	opened     []string
+	openSubs   [][]string
+	added      []string
+	seeks      []time.Duration
+	fastSeeks  []time.Duration
+	exactSeeks []time.Duration
+	subPos     int
+	openErr    error
+	addErr     error
+	nAudio     int
 }
 
 func newFakePlayer() *fakePlayer {
@@ -84,7 +86,14 @@ func (f *fakePlayer) TogglePause() error {
 
 func (f *fakePlayer) Seek(pos time.Duration) error {
 	f.seeks = append(f.seeks, pos)
+	f.exactSeeks = append(f.exactSeeks, pos)
 	return nil // the position is reported later, as libmpv does
+}
+
+func (f *fakePlayer) SeekFast(pos time.Duration) error {
+	f.seeks = append(f.seeks, pos)
+	f.fastSeeks = append(f.fastSeeks, pos)
+	return nil
 }
 
 func (f *fakePlayer) SeekRelative(d time.Duration) error { f.snap.Position += d; return nil }
@@ -919,6 +928,45 @@ func TestLiveStreamHasNoSeeking(t *testing.T) {
 	tt.Key(0, ui.KeyRight)
 	if f.snap.Position != pos {
 		t.Error("Right skipped in a live stream")
+	}
+}
+
+func TestScrubUsesSeekFastAndShowsChapterTip(t *testing.T) {
+	a, f, tt := newTestApp(t, 960, 600)
+	a.open("/movies/movie.mkv", nil)
+	f.snap.Chapters = []player.Chapter{
+		{Index: 0, Title: "Opening", Start: 0},
+		{Index: 1, Title: "Main Story", Start: 30 * time.Second},
+	}
+	f.snap.CachedRanges = []player.CacheRange{{Start: 0, End: 60 * time.Second}}
+	tt.Frame()
+
+	bar, ok := tt.Access("Playback position")
+	if !ok {
+		t.Fatal("seek bar missing")
+	}
+	b := bar.Bounds
+	y := b.Y + b.H/2
+	// Hover around 50% (45s -> Main Story).
+	tt.Move(b.X+6+(b.W-12)*0.5, y)
+	tt.Frame()
+	if !tt.HasText("0:45 · Main Story") {
+		t.Fatalf("chapter tooltip missing on hover: %q", tt.Texts())
+	}
+
+	// Dragging calls SeekFast while pressed and exact Seek on release.
+	tt.Press(b.X+6, y)
+	for i := 1; i <= 6; i++ {
+		tt.Move(b.X+6+float32(i)*(b.W-12)*0.1, y)
+		tt.Advance(30 * time.Millisecond)
+	}
+	tt.Release(b.X+6+(b.W-12)*0.6, y)
+	tt.Frame()
+	if len(f.fastSeeks) == 0 {
+		t.Fatal("expected SeekFast calls while dragging")
+	}
+	if len(f.exactSeeks) != 1 {
+		t.Fatalf("exactSeeks = %d, want 1 final exact seek on release", len(f.exactSeeks))
 	}
 }
 

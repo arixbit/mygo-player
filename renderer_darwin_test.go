@@ -1,0 +1,98 @@
+//go:build darwin && !ios
+
+package player
+
+import (
+	"testing"
+	"time"
+)
+
+func TestDarwinSurfacePoolStandbyReuseAndResizeBurstCap(t *testing.T) {
+	var created, destroyed int
+	inUse := map[*surfaceSlot]bool{}
+	var nextID uintptr = 1
+
+	pool := newSurfacePool(
+		func(w, h int) (*surfaceSlot, error) {
+			created++
+			s := &surfaceSlot{surface: nextID, fbo: uint32(nextID)}
+			nextID++
+			return s, nil
+		},
+		func(s *surfaceSlot) {
+			destroyed++
+			delete(inUse, s)
+		},
+		func(s *surfaceSlot) bool {
+			return inUse[s]
+		},
+	)
+
+	t0 := time.Now()
+	// Steady-state playback at windowed size: allocate 2 slots.
+	s1, err := pool.acquire(1280, 720, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inUse[s1] = true
+	s2, err := pool.acquire(1280, 720, t0.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inUse[s2] = true
+	if created != 2 {
+		t.Fatalf("created = %d, want 2", created)
+	}
+
+	// Switch to fullscreen size: windowed slots move to standby, not destroyed.
+	fs1, err := pool.acquire(2560, 1600, t0.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inUse[fs1] = true
+	if destroyed != 0 || created != 3 {
+		t.Fatalf("after fullscreen switch: created=%d destroyed=%d, want 3/0", created, destroyed)
+	}
+
+	// Exit fullscreen back to windowed size: reuses standby with zero allocations.
+	inUse[s1] = false
+	reused, err := pool.acquire(1280, 720, t0.Add(3*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reused != s1 || created != 3 {
+		t.Fatalf("expected standby slot reuse (created=%d, want 3)", created)
+	}
+
+	// Rapid live-resize burst caps active transient allocations to transientPoolCap.
+	burstStart := t0.Add(4 * time.Second)
+	for i := range transientPoolCap + 3 {
+		slot, err := pool.acquire(1400, 900, burstStart.Add(time.Duration(i)*10*time.Millisecond))
+		if err != nil {
+			t.Fatal(err)
+		}
+		inUse[slot] = true
+	}
+	if len(pool.active) != transientPoolCap {
+		t.Fatalf("transient burst active slots = %d, want %d", len(pool.active), transientPoolCap)
+	}
+
+	// Once resize settles past resizeBurstWindow, steady-state cap grows up to surfacePoolCap.
+	settled := burstStart.Add(resizeBurstWindow + 50*time.Millisecond)
+	for range surfacePoolCap {
+		slot, err := pool.acquire(1400, 900, settled)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inUse[slot] = true
+	}
+	if len(pool.active) != surfacePoolCap {
+		t.Fatalf("settled active slots = %d, want %d", len(pool.active), surfacePoolCap)
+	}
+
+	// Clean teardown destroys every slot ever created.
+	pool.destroyAll()
+	if destroyed != created {
+		t.Fatalf("destroyed=%d != created=%d (leaked %d slots)", destroyed, created, created-destroyed)
+	}
+}

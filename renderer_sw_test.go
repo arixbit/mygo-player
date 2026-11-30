@@ -12,7 +12,7 @@ import (
 )
 
 func fillNV12Split(buf *swFrameBuf, w, h int, topY, topCb, topCr, botY, botCb, botCr byte) {
-	buf.ensureNV12(w, h)
+	buf.ensureNV12(w, h, defaultYUVMatrix(w, h), false)
 	yPlane := buf.yuv.Planes[0]
 	uvPlane := buf.yuv.Planes[1]
 	stride := buf.yuv.Strides[0]
@@ -123,6 +123,96 @@ func TestSWRendererDoubleBufferRGBA(t *testing.T) {
 	tt.Frame()
 	if got := tt.Image().RGBAAt(32, 24); got.B < 220 || got.R > 20 {
 		t.Fatalf("RGBA frame 2 expected BLUE, got %+v", got)
+	}
+}
+
+func TestFillOpaqueAlpha(t *testing.T) {
+	// Cover full batches, leftover pixels, and slices without aligned starts.
+	for pixels := 0; pixels <= 17; pixels++ {
+		pix := make([]byte, 4*pixels+1)[1:]
+		for i := range pix {
+			pix[i] = byte(i)
+		}
+
+		fillOpaqueAlpha(pix)
+
+		for i, got := range pix {
+			want := byte(i)
+			if i%4 == 3 {
+				want = 255
+			}
+			if got != want {
+				t.Fatalf("%d pixels: byte %d = %d, want %d", pixels, i, got, want)
+			}
+		}
+	}
+}
+
+func BenchmarkFillOpaqueAlpha4K(b *testing.B) {
+	pix := make([]byte, 3840*2160*4)
+	fillOpaqueAlpha(pix)
+	b.SetBytes(int64(len(pix)))
+	b.ReportAllocs()
+	for b.Loop() {
+		fillOpaqueAlpha(pix)
+	}
+}
+
+func TestSWColorSpaceAndRenderSizeCap(t *testing.T) {
+	cases := []struct {
+		in   string
+		want ui.YUVMatrix
+		ok   bool
+	}{
+		{"bt.601", ui.BT601, true},
+		{"smpte-170m", ui.BT601, true},
+		{"bt.709", ui.BT709, true},
+		{"BT.2020-NCL", ui.BT2020, true},
+		{"auto", 0, false},
+		{"", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := parseMPVColorMatrix(tc.in)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("parseMPVColorMatrix(%q) = (%v, %v), want (%v, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+	if !parseMPVColorLevels("full") || !parseMPVColorLevels("PC") || parseMPVColorLevels("limited") || parseMPVColorLevels("") {
+		t.Fatal("parseMPVColorLevels returned unexpected range")
+	}
+
+	r := &swRenderer{displayedIdx: -1, readyIdx: -1}
+	m, full := r.resolveColorSpace(640, 360)
+	if m != ui.BT601 || full {
+		t.Fatalf("default SD color space = (%v, %v), want (BT601, false)", m, full)
+	}
+	r.SetColorSpace(ui.BT2020, true, true)
+	m, full = r.resolveColorSpace(640, 360)
+	if m != ui.BT2020 || !full {
+		t.Fatalf("explicit color space = (%v, %v), want (BT2020, true)", m, full)
+	}
+
+	// Auto SW cap scales 4K HiDPI viewport down to 1080p for 720p video while
+	// preserving aspect ratio, keeps native 4K for 4K video, and respects explicit
+	// or uncapped overrides.
+	sizeCases := []struct {
+		name        string
+		target, vid renderSize
+		maxDim      int
+		want        renderSize
+	}{
+		{"small viewport untouched", renderSize{640, 480}, renderSize{320, 240}, 0, renderSize{640, 480}},
+		{"720p on 4K capped to 1080p", renderSize{3840, 2160}, renderSize{1280, 720}, 0, renderSize{1920, 1080}},
+		{"4K video keeps 4K", renderSize{3840, 2160}, renderSize{3840, 2160}, 0, renderSize{3840, 2160}},
+		{"4K video explicit 1080p cap", renderSize{3840, 2160}, renderSize{3840, 2160}, 1920, renderSize{1920, 1080}},
+		{"uncapped (-1) keeps 4K for 720p", renderSize{3840, 2160}, renderSize{1280, 720}, -1, renderSize{3840, 2160}},
+		{"square HiDPI preserves 1:1", renderSize{2400, 2400}, renderSize{1280, 720}, 0, renderSize{1920, 1920}},
+	}
+	for _, tc := range sizeCases {
+		got := capSWRenderSize(tc.target, tc.vid, tc.maxDim)
+		if got != tc.want {
+			t.Errorf("%s: capSWRenderSize(%+v, %+v, %d) = %+v, want %+v", tc.name, tc.target, tc.vid, tc.maxDim, got, tc.want)
+		}
 	}
 }
 

@@ -10,6 +10,8 @@ LIBUNIBREAK_VER="6.1"
 LIBASS_VER="0.17.3"
 DAV1D_VER="1.5.1"
 LCMS2_VER="2.17"
+UCHARDET_VER="0.0.8"
+ZIMG_VER="3.0.6"
 LIBPLACEBO_VER="v7.349.0"
 FFMPEG_VER="7.1.1"
 MPV_VER="${MPV_VERSION:-0.40.0}"
@@ -102,6 +104,61 @@ build_common_libraries() {
   fetch_tar "https://github.com/mm2/Little-CMS/releases/download/lcms${LCMS2_VER}/lcms2-${LCMS2_VER}.tar.gz" "$SRC_DIR/lcms2"
   install_static_meson lcms2 -Djpeg=disabled -Dtiff=disabled -Dutils=false -Dtests=disabled
 
+  # uchardet (MPL 1.1 / GPL 2+ / LGPL 2.1+ tri-licensed; used under LGPL-2.1+) —
+  # automatic charset detection for non-UTF-8 external subtitles (GBK/GB18030/Big5/Shift-JIS).
+  fetch_tar "https://www.freedesktop.org/software/uchardet/releases/uchardet-${UCHARDET_VER}.tar.xz" "$SRC_DIR/uchardet"
+  awk '!/add_subdirectory\(test\)/ && !/add_subdirectory\(doc\)/' "$SRC_DIR/uchardet/CMakeLists.txt" > "$SRC_DIR/uchardet/CMakeLists.txt.tmp"
+  mv "$SRC_DIR/uchardet/CMakeLists.txt.tmp" "$SRC_DIR/uchardet/CMakeLists.txt"
+  local uchardet_src="$SRC_DIR/uchardet" uchardet_build="$MESON_BUILD_DIR/uchardet"
+  local cmake_args=(
+    -G Ninja
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_INSTALL_PREFIX="$MESON_PREFIX"
+    -DCMAKE_INSTALL_LIBDIR=lib
+    -DCMAKE_C_COMPILER="$CC"
+    -DCMAKE_CXX_COMPILER="$CXX"
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+    -DBUILD_SHARED_LIBS=OFF
+    -DBUILD_STATIC=ON
+    -DBUILD_BINARY=OFF
+    -DTARGET_ARCHITECTURE="$ARCH"
+  )
+  if [[ "$LIBMPV_PLATFORM" == macos ]]; then
+    cmake_args+=(
+      -DCMAKE_OSX_ARCHITECTURES="$ARCH"
+      -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_MIN"
+    )
+  elif [[ "$LIBMPV_PLATFORM" == windows ]]; then
+    uchardet_src="$(cygpath -m "$uchardet_src")"
+  fi
+  cmake -S "$uchardet_src" -B "$uchardet_build" "${cmake_args[@]}"
+  cmake --build "$uchardet_build" -j"$JOBS"
+  cmake --install "$uchardet_build"
+  if [[ "$LIBMPV_PLATFORM" == macos && -f "$PREFIX/lib/pkgconfig/uchardet.pc" ]]; then
+    awk '{gsub(/-lstdc\+\+/, "-lc++"); print}' "$PREFIX/lib/pkgconfig/uchardet.pc" > "$PREFIX/lib/pkgconfig/uchardet.pc.tmp"
+    mv "$PREFIX/lib/pkgconfig/uchardet.pc.tmp" "$PREFIX/lib/pkgconfig/uchardet.pc"
+  elif [[ "$LIBMPV_PLATFORM" == windows ]]; then
+    normalize_pc_files
+  fi
+
+  # zimg (WTFPL) — high-quality SIMD scaling, colorspace conversion, and HDR/OSD blending.
+  fetch_tar "https://github.com/sekrit-twc/zimg/archive/refs/tags/release-${ZIMG_VER}.tar.gz" "$SRC_DIR/zimg"
+  (
+    cd "$SRC_DIR/zimg"
+    ./autogen.sh
+  )
+  local zimg_stl="-lstdc++"
+  local zimg_extra=()
+  if [[ "$LIBMPV_PLATFORM" == macos ]]; then
+    zimg_stl="-lc++"
+    zimg_extra+=(--host="${FFMPEG_ARCH/arm64/aarch64}-apple-darwin")
+  elif [[ "$LIBMPV_PLATFORM" == windows && "$ARCH" == "aarch64" ]]; then
+    zimg_stl="-lc++"
+  fi
+  install_static_autotools zimg "${zimg_extra[@]}" \
+    --disable-testapp --disable-example --disable-unit-test STL_LIBS="$zimg_stl"
+
   # libplacebo requires its fast_float, glad, jinja, and markupsafe submodules.
   if [[ ! -d "$SRC_DIR/libplacebo" ]]; then
     git clone --depth 1 --branch "$LIBPLACEBO_VER" --recurse-submodules --shallow-submodules \
@@ -137,10 +194,10 @@ build_ffmpeg() (
   make -j"$JOBS" install
 )
 
-MPV_BASE_OPTIONS=(-Dgpl=false -Dlibmpv=true -Dcplayer=false -Dbuild-date=false -Dtests=false)
+MPV_BASE_OPTIONS=(-Dgpl=false -Dlibmpv=true -Dcplayer=false -Dbuild-date=false -Dtests=false -Duchardet=enabled -Dzimg=enabled)
 MPV_DISABLED_FEATURES=(
-  -Dlua=disabled -Djavascript=disabled -Duchardet=disabled -Drubberband=disabled
-  -Dzimg=disabled -Dvapoursynth=disabled -Dlibarchive=disabled -Dlibbluray=disabled
+  -Dlua=disabled -Djavascript=disabled -Drubberband=disabled
+  -Dvapoursynth=disabled -Dlibarchive=disabled -Dlibbluray=disabled
   -Ddvdnav=disabled -Dcdda=disabled -Djpeg=disabled
 )
 MPV_DOC_OPTIONS=(-Dhtml-build=disabled -Dmanpage-build=disabled -Dpdf-build=disabled)

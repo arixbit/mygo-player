@@ -110,7 +110,7 @@ func (a *demoApp) seekBar(c *ui.Context, s player.Snapshot, pos, dur float64, no
 				a.scrubbing = true
 				if now.Sub(a.lastScrubSeek) >= scrubSeekEvery {
 					a.lastScrubSeek = now
-					a.seek(val)
+					a.seekFast(val) // keyframe preview while dragging
 				}
 			} else {
 				a.seek(val) // arrows, Page Up/Down, Home/End
@@ -119,7 +119,7 @@ func (a *demoApp) seekBar(c *ui.Context, s player.Snapshot, pos, dur float64, no
 		}
 		if a.scrubbing && !pressed {
 			a.scrubbing = false
-			a.seek(a.scrubPos) // exactly where it was let go
+			a.seek(a.scrubPos) // exact frame where it was let go
 			a.holdUntil = now.Add(seekHold)
 		}
 
@@ -128,10 +128,10 @@ func (a *demoApp) seekBar(c *ui.Context, s player.Snapshot, pos, dur float64, no
 		if seekable {
 			frac = float32(min(max(val/dur, 0), 1))
 		}
-		drawSliderTrack(bar, pad, frac, hot, hudText)
+		drawSeekTrack(bar, pad, frac, hot, hudText, dur, s.CachedRanges, s.Chapters)
 
 		// The time preview: under the pointer while hovering, at the
-		// thumb while dragging.
+		// thumb while dragging. Includes the chapter title when present.
 		px, _, over := bar.PointerPosition()
 		w := bar.Bounds().W - 2*pad
 		if !seekable || w <= 0 || !(over || pressed) {
@@ -142,11 +142,27 @@ func (a *demoApp) seekBar(c *ui.Context, s player.Snapshot, pos, dur float64, no
 			f := min(max((px-pad)/w, 0), 1)
 			x, at = pad+w*f, float64(f)*dur
 		}
-		ui.Text(c.Key("seek-tip"), formatClock(secs(at), dur >= 3600)).Absolute().Left(x).Bottom(24).
+		tip := formatClock(secs(at), dur >= 3600)
+		if ch := chapterAt(s.Chapters, secs(at)); ch != "" {
+			tip += " · " + ch
+		}
+		ui.Text(c.Key("seek-tip"), tip).Absolute().Left(x).Bottom(24).
 			TranslatePercent(-50, 0).Padding(3, 7).Radius(7).Background(tipSurface(c)).
 			FontSize(12).FontFeatures("tnum").TextColor(hudText).SingleLine().IgnoreInput(true).
 			AccessHidden(true).Transition(tipTransition)
 	})
+}
+
+func chapterAt(chapters []player.Chapter, at time.Duration) string {
+	var title string
+	for _, ch := range chapters {
+		if ch.Start <= at {
+			title = ch.Title
+		} else {
+			break
+		}
+	}
+	return title
 }
 
 func tipSurface(c *ui.Context) ui.Color {
@@ -154,6 +170,45 @@ func tipSurface(c *ui.Context) ui.Color {
 		return ui.RGB(20, 20, 24)
 	}
 	return ui.RGBA(20, 20, 24, 0.92)
+}
+
+// drawSeekTrack paints the playback seek bar including buffered cache ranges
+// and chapter tick marks.
+func drawSeekTrack(bar ui.Element, pad, frac float32, hot bool, fill ui.Color, dur float64, cached []player.CacheRange, chapters []player.Chapter) {
+	th := bar.AnimateTo("track", pick(hot, 6, 4), motionTrack)
+	knob := bar.AnimateTo("knob", pick(hot, 1, 0), motionTrack)
+	bar.Draw(func(p *ui.Painter, r ui.Rect) {
+		x0, w := r.X+pad, r.W-2*pad
+		cy := r.Y + r.H/2
+		p.Fill(ui.Rect{X: x0, Y: cy - th/2, W: w, H: th}, hudTrack, th/2)
+		if dur > 0 {
+			for _, cr := range cached {
+				sf := float32(min(max(cr.Start.Seconds()/dur, 0), 1))
+				ef := float32(min(max(cr.End.Seconds()/dur, 0), 1))
+				if ef > sf {
+					p.Fill(ui.Rect{X: x0 + w*sf, Y: cy - th/2, W: max(w*(ef-sf), th), H: th}, hudCache, th/2)
+				}
+			}
+		}
+		if frac > 0 {
+			p.Fill(ui.Rect{X: x0, Y: cy - th/2, W: max(w*frac, th), H: th}, fill, th/2)
+		}
+		if dur > 0 {
+			for _, ch := range chapters {
+				if ch.Start <= 0 {
+					continue
+				}
+				cf := float32(ch.Start.Seconds() / dur)
+				if cf > 0.01 && cf < 0.99 {
+					p.Fill(ui.Rect{X: x0 + w*cf - 1, Y: cy - th/2, W: 2, H: th}, ui.RGBA(0, 0, 0, 0.55), 0)
+				}
+			}
+		}
+		if knob > 0.01 {
+			d := 12 * knob
+			p.Fill(ui.Rect{X: x0 + w*frac - d/2, Y: cy - d/2, W: d, H: d}, ui.RGB(255, 255, 255), d/2)
+		}
+	})
 }
 
 // drawSliderTrack paints a slider's track and animates its thickness and

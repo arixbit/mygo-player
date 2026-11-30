@@ -172,6 +172,31 @@ _ = p.SetPanscan(1.0) // fill a View whose aspect differs from the video (no bla
 
 Playback notes: `TogglePause`/`Play` at EOF replay from the start; with the default `KeepOpen`, `OnEndFile(nil)` fires once when EOF is reached; `Close` may be called from inside `OnStateChange`/`OnEndFile`; position-only `OnStateChange` notifications are throttled to ~100 ms while `Snapshot().Position` keeps full precision.
 
+## Playback Smoothness, System Integration & Pro APIs
+
+- **Dual-mode seeking & buffered ranges**: Use `SeekFast(pos)` (`absolute+keyframes`) while dragging a seek bar and `Seek(pos)` (`absolute+exact`) on release. HTTP(S) streams automatically enable reconnection (`Options.NetworkReconnect`, default `true`) and mirror buffered spans into `Snapshot().CacheDuration` and `Snapshot().CachedRanges`.
+- **Rendering & HDR quality**: macOS uses OpenGL 3.2 `GLsync` fences and standby surface pooling for smooth ProMotion playback and resize/fullscreen transitions; Windows/Linux software rendering reads live stream color matrix/levels (`BT.601`/`BT.709`/`BT.2020`, limited/full) and caps HiDPI upscaling via `Options.MaxSWRenderDim` (auto-capped to `max(video, 1920)` while preserving exact viewport aspect ratio). Select scaling & HDR tone-mapping presets via `Options.Quality` (`QualityDefault`, `QualityFast`, `QualityBalanced`, `QualityHigh`); audio pitch correction stays enabled by default at non-1× speeds.
+- **System power awareness (`mygo.Power`)**: Inside a running MyGo app, `Options.PreventSleep` (default `true`) keeps the display awake during video playback (or system awake for audio-only media), and `Options.PauseOnLockScreen` (default `true`) pauses playback on screen lock or suspend.
+- **Chapters, dual subtitles & language preferences**:
+  - `Chapters()` / `Snapshot().Chapters` / `Snapshot().Chapter`, `SeekChapter(index)`, `NextChapter()`, `PrevChapter()`.
+  - Simultaneous secondary subtitles via `SelectSecondarySubtitleTrack(id)`, `DisableSecondarySubtitleTrack()`, `SetSecondarySubtitleVisible(bool)` (`Snapshot().SecondarySubTrackID`, `SecondarySubVisible`).
+  - Automatic track selection via `Options.PreferredAudioLangs` / `PreferredSubLangs` (or `SetPreferredAudioLangs` / `SetPreferredSubLangs`), plus automatic subtitle charset detection (`sub-codepage=auto`, `SetSubtitleCodepage`, backed by LGPL-compatible `uchardet` in the build scripts).
+- **In-memory screenshots & live stats**: `Screenshot(mode...)` captures `ScreenshotSubtitles`, `ScreenshotVideo`, or `ScreenshotWindow` directly into `*image.RGBA` with zero temporary files; `Stats()` queries live codecs, FPS, dropped frames, hardware decoder, color/HDR metadata, A/V sync, and cache bytes on demand.
+
+```go
+p, err := player.New(player.Options{
+	Quality:             player.QualityBalanced,
+	PreferredAudioLangs: []string{"jpn", "ja", "eng"},
+	PreferredSubLangs:   []string{"zh", "chs", "sc", "eng"},
+})
+_ = p.SelectSubtitleTrack(1)
+_ = p.SelectSecondarySubtitleTrack(2) // bilingual dual subtitles
+_ = p.SeekChapter(1)                  // jump to chapter 1
+img, _ := p.Screenshot(player.ScreenshotSubtitles)
+stats, _ := p.Stats()
+log.Printf("screenshot=%v codec=%s hdr=%v drops=%d", img.Bounds(), stats.VideoCodec, stats.HDR, stats.DroppedFrames)
+```
+
 ## Headless UI Testing (`ui.NewTester`)
 
 Because `player.View` renders straight into MyGo's scene graph, you can test player layouts, HUD overlays, empty/idle states, and HiDPI viewport sizing deterministically with MyGo's headless `ui.NewTester`—without opening a window or even installing `libmpv`:

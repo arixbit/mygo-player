@@ -172,6 +172,31 @@ _ = p.SetPanscan(1.0) // View 与视频宽高比不同时铺满画面（无黑�
 
 播放行为说明：播完后 `TogglePause`/`Play` 会从头重播；默认 `KeepOpen` 下首次到达结尾会触发一次 `OnEndFile(nil)`；可以在 `OnStateChange`/`OnEndFile` 回调内直接调用 `Close`；仅位置变化引起的 `OnStateChange` 通知限频约 100 ms，`Snapshot().Position` 精度不变。
 
+## 流畅度优化、系统集成与专业播放能力
+
+- **双模式寻帧与缓冲进度**：拖动进度条时调用 `SeekFast(pos)`（`absolute+keyframes` 关键帧秒出画面），松手时调用 `Seek(pos)`（`absolute+exact` 精准落帧）。HTTP(S) 在线流默认开启自动重连（`Options.NetworkReconnect`，默认 `true`），并将缓冲状态同步到 `Snapshot().CacheDuration` 与 `Snapshot().CachedRanges`。
+- **渲染管线与 HDR 画质预设**：macOS 使用 OpenGL 3.2 `GLsync` 围栏与常驻备选池（全屏/窗口切换免重复分配，降低缩放显存抖动）；Windows/Linux 软渲染自动读取真实色彩矩阵与色阶（`BT.601`/`BT.709`/`BT.2020`、limited/full），并通过 `Options.MaxSWRenderDim` 智能限制高分屏下的 CPU 无效放大（默认按 `max(视频长边, 1920)` 等比封顶，保持画面比例与字幕布局不变）。可通过 `Options.Quality` 选择画质与 HDR 色调映射档位（`QualityDefault`、`QualityFast`、`QualityBalanced`、`QualityHigh`），倍速播放默认开启音高修正。
+- **防熄屏与锁屏自动暂停（`mygo.Power`）**：在运行中的 MyGo 应用内，`Options.PreventSleep`（默认 `true`）在播放视频时自动保持屏幕常亮（纯音频时仅保持系统唤醒），`Options.PauseOnLockScreen`（默认 `true`）在锁屏或系统休眠时自动暂停播放。
+- **章节、双语字幕与语言偏好**：
+  - 章节导航：`Chapters()` / `Snapshot().Chapters` / `Snapshot().Chapter`、`SeekChapter(index)`、`NextChapter()`、`PrevChapter()`。
+  - 双语字幕：`SelectSecondarySubtitleTrack(id)`、`DisableSecondarySubtitleTrack()`、`SetSecondarySubtitleVisible(bool)`（同步至 `Snapshot().SecondarySubTrackID` 与 `SecondarySubVisible`）。
+  - 自动语言选轨与字幕编码：`Options.PreferredAudioLangs` / `PreferredSubLangs`（及运行时 `SetPreferredAudioLangs` / `SetPreferredSubLangs`），默认启用 `sub-codepage=auto` 并支持 `SetSubtitleCodepage`（构建脚本已集成 LGPL 兼容的 `uchardet` 与 `zimg`）。
+- **内存零落盘截图与实时统计**：`Screenshot(mode...)` 直接在内存中截取 `*image.RGBA`（支持 `ScreenshotSubtitles`、`ScreenshotVideo`、`ScreenshotWindow`）；`Stats()` 按需查询编解码器、实时帧率、丢帧数、硬解后端、色彩/HDR 元数据、音画同步与缓存信息。
+
+```go
+p, err := player.New(player.Options{
+	Quality:             player.QualityBalanced,
+	PreferredAudioLangs: []string{"jpn", "ja", "eng"},
+	PreferredSubLangs:   []string{"zh", "chs", "sc", "eng"},
+})
+_ = p.SelectSubtitleTrack(1)
+_ = p.SelectSecondarySubtitleTrack(2) // 同时开启副字幕（双语字幕）
+_ = p.SeekChapter(1)                  // 跳转到指定章节
+img, _ := p.Screenshot(player.ScreenshotSubtitles)
+stats, _ := p.Stats()
+log.Printf("截图=%v 编码=%s HDR=%v 丢帧=%d", img.Bounds(), stats.VideoCodec, stats.HDR, stats.DroppedFrames)
+```
+
 ## 无头 UI 测试（`ui.NewTester`）
 
 因为 `player.View` 直接渲染在 MyGo 的原生 UI 图层中，你可以直接使用 MyGo 的无头测试工具 `ui.NewTester` 来验证播放界面布局、叠层控制栏、空状态/空闲状态以及高分屏视口尺寸——无需弹出真实窗口，甚至不需要本机安装 `libmpv`：

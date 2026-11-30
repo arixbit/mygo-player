@@ -44,6 +44,8 @@ FTL, or Zlib-compatible libraries:
 - **HarfBuzz** — MIT
 - **FriBidi** — LGPL-2.1-or-later
 - **Little CMS (lcms2)** — MIT
+- **uchardet** — MPL-1.1 / GPL-2.0+ / LGPL-2.1+ tri-licensed (used under LGPL-2.1-or-later)
+- **zimg** — WTFPL
 - **dav1d** — BSD-2-Clause
 - **libunibreak** — Zlib
 - **libiconv** (static builds where needed) — LGPL-2.1-or-later

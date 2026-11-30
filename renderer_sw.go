@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -97,16 +98,16 @@ func (b *swFrameBuf) ensureRGBA(w, h int) (*image.RGBA, uintptr) {
 
 // ensureNV12 prepares a contiguous 64-byte-stride NV12 buffer (luma followed
 // by interleaved CbCr chroma) for zero-copy ui.Bitmap.UpdateYUV presentation.
-func (b *swFrameBuf) ensureNV12(w, h int) (unsafe.Pointer, uintptr) {
+func (b *swFrameBuf) ensureNV12(w, h int, matrix ui.YUVMatrix, fullRange bool) (unsafe.Pointer, uintptr) {
 	stride := alignUp(w, swBufAlign)
 	ySize := stride * h
 	uvSize := stride * ((h + 1) / 2)
 	need := ySize + uvSize
-	matrix := defaultYUVMatrix(w, h)
 	if b.mode == swFormatNV12 && b.w == w && b.h == h &&
 		len(b.yuv.Planes[0]) == ySize && len(b.yuv.Planes[1]) == uvSize &&
 		b.yuv.Strides[0] == stride {
 		b.yuv.Matrix = matrix
+		b.yuv.FullRange = fullRange
 		return unsafe.Pointer(&b.yuv.Planes[0][0]), uintptr(stride)
 	}
 	pix := b.ensureAlignedBytes(need)
@@ -122,8 +123,9 @@ func (b *swFrameBuf) ensureNV12(w, h int) (unsafe.Pointer, uintptr) {
 			pix[ySize : ySize+uvSize],
 			nil,
 		},
-		Strides: [3]int{stride, stride, 0},
-		Matrix:  matrix,
+		Strides:   [3]int{stride, stride, 0},
+		Matrix:    matrix,
+		FullRange: fullRange,
 	}
 	return unsafe.Pointer(&pix[0]), uintptr(stride)
 }
@@ -149,7 +151,35 @@ type swRenderer struct {
 	lastH        int
 	bitmap       *ui.Bitmap
 
+	colorKnown  bool
+	colorMatrix ui.YUVMatrix
+	fullRange   bool
+
 	activeFormat atomic.Int32
+}
+
+// SetColorSpace records libmpv's reported output color matrix and level range
+// so NV12 presentation uses actual stream metadata instead of guessing by size.
+func (r *swRenderer) SetColorSpace(matrix ui.YUVMatrix, known, fullRange bool) {
+	r.frameMu.Lock()
+	changed := r.colorKnown != known || r.colorMatrix != matrix || r.fullRange != fullRange
+	r.colorKnown = known
+	r.colorMatrix = matrix
+	r.fullRange = fullRange
+	r.frameMu.Unlock()
+	if changed && swFormatMode(r.activeFormat.Load()) == swFormatNV12 {
+		r.RequestRedraw()
+	}
+}
+
+func (r *swRenderer) resolveColorSpace(w, h int) (ui.YUVMatrix, bool) {
+	r.frameMu.Lock()
+	known, matrix, full := r.colorKnown, r.colorMatrix, r.fullRange
+	r.frameMu.Unlock()
+	if known {
+		return matrix, full
+	}
+	return defaultYUVMatrix(w, h), full
 }
 
 func newSWRenderer(client *mpv.Client, onFrame func()) (*swRenderer, error) {
@@ -263,7 +293,8 @@ func (r *swRenderer) run(ready chan<- error) {
 
 		var renderErr error
 		if pixelFmt == swFormatNV12 {
-			renderErr = renderSWNV12(rctx, buf, w, h, blockTarget)
+			matrix, fullRange := r.resolveColorSpace(w, h)
+			renderErr = renderSWNV12(rctx, buf, w, h, matrix, fullRange, blockTarget)
 			if renderErr != nil {
 				// Libmpv rejected NV12 during actual frame conversion; permanently
 				// fall back to RGBA and immediately retry this frame.
@@ -288,14 +319,14 @@ func (r *swRenderer) run(ready chan<- error) {
 // selects RGBA (for ui.Bitmap.Update).
 func probeSWFormat(rctx *mpv.RenderContext) swFormatMode {
 	var probe swFrameBuf
-	if err := renderSWNV12(rctx, &probe, 4, 4, false); err == nil {
+	if err := renderSWNV12(rctx, &probe, 4, 4, ui.BT601, false, false); err == nil {
 		return swFormatNV12
 	}
 	return swFormatRGBA
 }
 
-func renderSWNV12(rctx *mpv.RenderContext, buf *swFrameBuf, w, h int, blockForTargetTime bool) error {
-	ptr, stride := buf.ensureNV12(w, h)
+func renderSWNV12(rctx *mpv.RenderContext, buf *swFrameBuf, w, h int, matrix ui.YUVMatrix, fullRange, blockForTargetTime bool) error {
+	ptr, stride := buf.ensureNV12(w, h, matrix, fullRange)
 	size := [2]int32{int32(w), int32(h)}
 	var block int32
 	if blockForTargetTime {
@@ -344,6 +375,15 @@ func renderSWRGBA(rctx *mpv.RenderContext, buf *swFrameBuf, w, h int, blockForTa
 }
 
 func fillOpaqueAlpha(pix []byte) {
+	// Set four alpha bytes per iteration without reading the RGB bytes.
+	for len(pix) >= 16 {
+		chunk := pix[:16]
+		chunk[3] = 0xff
+		chunk[7] = 0xff
+		chunk[11] = 0xff
+		chunk[15] = 0xff
+		pix = pix[16:]
+	}
 	for i := 3; i < len(pix); i += 4 {
 		pix[i] = 0xff
 	}
@@ -371,4 +411,30 @@ func defaultYUVMatrix(w, h int) ui.YUVMatrix {
 		return ui.BT709
 	}
 	return ui.BT601
+}
+
+// parseMPVColorMatrix maps libmpv's colormatrix string (e.g. "bt.709",
+// "bt.601", "bt.2020-ncl") to a MyGo ui.YUVMatrix.
+func parseMPVColorMatrix(name string) (ui.YUVMatrix, bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "bt.601", "smpte-170m", "bt.470bg", "fcc", "smpte-240m":
+		return ui.BT601, true
+	case "bt.709":
+		return ui.BT709, true
+	case "bt.2020-ncl", "bt.2020-cl", "bt.2020", "dolbyvision":
+		return ui.BT2020, true
+	default:
+		return 0, false
+	}
+}
+
+// parseMPVColorLevels maps libmpv's colorlevels string ("full"/"pc" vs
+// "limited"/"tv") to ui.YUVImage.FullRange.
+func parseMPVColorLevels(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "full", "pc":
+		return true
+	default:
+		return false
+	}
 }
