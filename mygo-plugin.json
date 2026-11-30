@@ -6,33 +6,33 @@
       "files": {
         "darwin-amd64": {
           "name": "libmpv.dylib",
-          "url": "https://github.com/arixbit/mygo-player/releases/download/native-mpv/libmpv-darwin-amd64-3afebd742c1d.dylib",
-          "sha256": "3afebd742c1d422035ccf85ca37f2c41c561406fb380ef640fbb41b930bcad79"
+          "url": "https://github.com/arixbit/mygo-player/releases/download/native-mpv/libmpv-darwin-amd64-ee41464a5a0e.dylib",
+          "sha256": "ee41464a5a0ec190bb76cb082fdc74b32c79dee65718e78c8d9dd665502a79db"
         },
         "darwin-arm64": {
           "name": "libmpv.dylib",
-          "url": "https://github.com/arixbit/mygo-player/releases/download/native-mpv/libmpv-darwin-arm64-9b30ee0fa2fd.dylib",
-          "sha256": "9b30ee0fa2fdbd1ba2389eb717275f1c1cf045e9d8ef371e4e92c07be2ed72e4"
+          "url": "https://github.com/arixbit/mygo-player/releases/download/native-mpv/libmpv-darwin-arm64-95e80183d0a2.dylib",
+          "sha256": "95e80183d0a27a4855844deb76cb7313aa24cba655f0cf1554611d3afc193b78"
         },
         "linux-amd64": {
           "name": "libmpv.so",
-          "url": "https://github.com/arixbit/mygo-player/releases/download/native-mpv/libmpv-linux-amd64-ff0f53e9e016.so",
-          "sha256": "ff0f53e9e016203969454e04ff45ca9c87fbf3ea4256a427c8070c055ce6c203"
+          "url": "https://github.com/arixbit/mygo-player/releases/download/native-mpv/libmpv-linux-amd64-4577da27d4aa.so",
+          "sha256": "4577da27d4aa9e3530583316e06d2796404ee927768c005eba6150ccf0845e26"
         },
         "linux-arm64": {
           "name": "libmpv.so",
-          "url": "https://github.com/arixbit/mygo-player/releases/download/native-mpv/libmpv-linux-arm64-4c1df7be7670.so",
-          "sha256": "4c1df7be767032366cfc65cbec6821f71dceaf76e5828b0f61fd2d105394c12f"
+          "url": "https://github.com/arixbit/mygo-player/releases/download/native-mpv/libmpv-linux-arm64-c7019688cbdc.so",
+          "sha256": "c7019688cbdcb8aa631a8c4f1525e757e2b7a932ee44df264d0288dc55b87ebc"
         },
         "windows-amd64": {
           "name": "mpv-2.dll",
-          "url": "https://github.com/arixbit/mygo-player/releases/download/native-mpv/mpv-2-windows-amd64-e73c46f4f900.dll",
-          "sha256": "e73c46f4f900c5191a211f83028d50078c51c6ad0e6d4c055a2d6a45ddb06932"
+          "url": "https://github.com/arixbit/mygo-player/releases/download/native-mpv/mpv-2-windows-amd64-93979adb82bf.dll",
+          "sha256": "93979adb82bf7e366b59798ee51773d82e34e93b412e058b7869e7a6ebbcc477"
         },
         "windows-arm64": {
           "name": "mpv-2.dll",
-          "url": "https://github.com/arixbit/mygo-player/releases/download/native-mpv/mpv-2-windows-arm64-c2c40f9a8884.dll",
-          "sha256": "c2c40f9a88849881b7fb822a3718f3083e4103fc4ec6027733b6b26ec38727aa"
+          "url": "https://github.com/arixbit/mygo-player/releases/download/native-mpv/mpv-2-windows-arm64-cc1c92e34495.dll",
+          "sha256": "cc1c92e34495db8e6e5f5ac1ba8bb79bc2595f74db8a15a62e53b51da231ad49"
         }
       }
     }

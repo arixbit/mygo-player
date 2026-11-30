@@ -390,6 +390,23 @@ func TestIntegrationSWRendererRealLibmpv(t *testing.T) {
 			return w == 640 && h == 480
 		})
 
+		// Regression guard for mpv 7a94ec57: non-square video rotated 90/270
+		// must render cleanly on MPV_RENDER_API_TYPE_SW without hitting
+		// mp_image_crop's assertion (x1 <= img->w && y1 <= img->h).
+		for _, rot := range []string{"90", "270", "0"} {
+			before := r.FramesRendered()
+			if err := client.SetPropertyString("video-rotate", rot); err != nil {
+				r.Close()
+				stopEvents()
+				client.TerminateDestroy()
+				t.Fatalf("cycle %d: set video-rotate=%s: %v", cycle, rot, err)
+			}
+			r.RequestRedraw()
+			waitFor(t, 4*time.Second, "SW renderer frame after rotate "+rot, func() bool {
+				return r.FramesRendered() > before
+			})
+		}
+
 		r.Close()
 		stopEvents()
 		client.TerminateDestroy()
