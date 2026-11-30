@@ -206,7 +206,7 @@ else
   MPV_LINK_ARGS="['-L${MESON_PREFIX}/lib','-static','-static-libgcc','-static-libstdc++','-Wl,-Bstatic','-lstdc++','-lwinpthread','-Wl,-Bdynamic','-Wl,--exclude-libs,ALL']"
 fi
 
-fetch_tar "https://github.com/mpv-player/mpv/archive/refs/tags/v${MPV_VER}.tar.gz" "$SRC_DIR/mpv"
+fetch_mpv_source
 # On Windows ARM64, mingw-w64's <winnt.h> defines MemoryBarrier() as a
 # function-like macro, which collides with gl->MemoryBarrier(...) in ra_gl.c.
 if [[ -f "$SRC_DIR/mpv/video/out/opengl/common.h" ]]; then

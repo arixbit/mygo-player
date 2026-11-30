@@ -210,6 +210,20 @@ build_ffmpeg() (
   make -j"$JOBS" install
 )
 
+fetch_mpv_source() {
+  fetch_tar "https://github.com/mpv-player/mpv/archive/refs/tags/v${MPV_VER}.tar.gz" "$SRC_DIR/mpv"
+  # Backport upstream mpv commit 7a94ec57 ("vo_libmpv: use the VO_CAP of the
+  # renderer backend instead of the VO"). render_backend_sw sets driver_caps=0
+  # because it cannot rotate; passing ctx->vo->driver->caps (VO_CAP_ROTATE90)
+  # swaps src_rc and aborts in mp_image_crop whenever video-rotate is 90/270.
+  local vo_libmpv="$SRC_DIR/mpv/video/out/vo_libmpv.c"
+  if grep -Fq "ctx->vo->driver->caps" "$vo_libmpv"; then
+    sed "s/ctx->vo->driver->caps/ctx->renderer->driver_caps/g" "$vo_libmpv" > "${vo_libmpv}.tmp"
+    mv "${vo_libmpv}.tmp" "$vo_libmpv"
+  fi
+  grep -Fq "ctx->renderer->driver_caps" "$vo_libmpv"
+}
+
 MPV_BASE_OPTIONS=(-Dgpl=false -Dlibmpv=true -Dcplayer=false -Dbuild-date=false -Dtests=false -Duchardet=enabled -Dzimg=enabled)
 MPV_DISABLED_FEATURES=(
   -Dlua=disabled -Djavascript=disabled -Drubberband=disabled

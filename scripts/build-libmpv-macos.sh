@@ -90,7 +90,7 @@ cat > "$BUILD_DIR/mpv-native.ini" <<EOF
 pkg-config = '$WORK_DIR/bin/pkg-config-static'
 EOF
 
-fetch_tar "https://github.com/mpv-player/mpv/archive/refs/tags/v${MPV_VER}.tar.gz" "$SRC_DIR/mpv"
+fetch_mpv_source
 meson setup "$BUILD_DIR/mpv" "$SRC_DIR/mpv" \
   --native-file "$BUILD_DIR/mpv-native.ini" \
   --prefix="$PREFIX" --libdir=lib --buildtype=release \

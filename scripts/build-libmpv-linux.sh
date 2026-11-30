@@ -150,7 +150,7 @@ EOF
 # interop disabled so libmpv.so never depends on libX11, libwayland, libEGL, or
 # libdisplay-info; mpv's vd_lavc.c still drives vaapi-copy hardware decoding
 # directly through FFmpeg's --enable-vaapi (libva + libva-drm).
-fetch_tar "https://github.com/mpv-player/mpv/archive/refs/tags/v${MPV_VER}.tar.gz" "$SRC_DIR/mpv"
+fetch_mpv_source
 meson setup "$BUILD_DIR/mpv" "$SRC_DIR/mpv" \
   --native-file "$BUILD_DIR/mpv-native.ini" \
   --prefix="$PREFIX" --libdir=lib --buildtype=release \
