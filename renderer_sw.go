@@ -135,17 +135,7 @@ type swRenderer struct {
 	client  *mpv.Client
 	onFrame func()
 
-	wake chan struct{}
-	stop chan struct{}
-	done chan struct{}
-
-	sizeMu      sync.Mutex
-	explicitW   int
-	explicitH   int
-	videoW      int
-	videoH      int
-	forceRedraw atomic.Bool
-	framesDrawn atomic.Uint64
+	renderWorker
 
 	// Wait-free triple-buffer mailbox handoff between the render goroutine and
 	// the UI thread. The worker always renders into a slot distinct from both
@@ -160,61 +150,19 @@ type swRenderer struct {
 	bitmap       *ui.Bitmap
 
 	activeFormat atomic.Int32
-
-	lastErrMu sync.Mutex
-	lastErr   error
 }
 
 func newSWRenderer(client *mpv.Client, onFrame func()) (*swRenderer, error) {
 	r := &swRenderer{
 		client:       client,
 		onFrame:      onFrame,
-		wake:         make(chan struct{}, 1),
-		stop:         make(chan struct{}),
-		done:         make(chan struct{}),
 		displayedIdx: -1,
 		readyIdx:     -1,
 	}
-	ready := make(chan error, 1)
-	go r.run(ready)
-	if err := <-ready; err != nil {
-		<-r.done
+	if err := r.start(true, r.run); err != nil {
 		return nil, err
 	}
 	return r, nil
-}
-
-func (r *swRenderer) SetViewportSize(w, h int) {
-	w, h = normalizeSWDim(w, h)
-	r.sizeMu.Lock()
-	changed := r.explicitW != w || r.explicitH != h
-	r.explicitW, r.explicitH = w, h
-	r.sizeMu.Unlock()
-	if changed {
-		r.forceRedraw.Store(true)
-		r.signalWake()
-	}
-}
-
-func (r *swRenderer) SetVideoSize(w, h int) {
-	w, h = normalizeSWDim(w, h)
-	r.sizeMu.Lock()
-	changed := r.videoW != w || r.videoH != h
-	r.videoW, r.videoH = w, h
-	r.sizeMu.Unlock()
-	if changed {
-		r.forceRedraw.Store(true)
-		r.signalWake()
-	}
-}
-
-func (r *swRenderer) RequestRedraw() {
-	r.forceRedraw.Store(true)
-	r.signalWake()
-}
-
-func (r *swRenderer) FramesRendered() uint64 {
-	return r.framesDrawn.Load()
 }
 
 func (r *swRenderer) FrameSize() (int, int) {
@@ -265,38 +213,6 @@ func (r *swRenderer) applyFrameToBitmapLocked(f *swFrameBuf) {
 	}
 }
 
-func (r *swRenderer) Close() {
-	select {
-	case <-r.stop:
-		return
-	default:
-		close(r.stop)
-	}
-	r.signalWake()
-	<-r.done
-}
-
-func (r *swRenderer) signalWake() {
-	select {
-	case r.wake <- struct{}{}:
-	default:
-	}
-}
-
-func (r *swRenderer) targetSize() (int, int) {
-	r.sizeMu.Lock()
-	ew, eh := r.explicitW, r.explicitH
-	vw, vh := r.videoW, r.videoH
-	r.sizeMu.Unlock()
-	if ew > 0 && eh > 0 {
-		return ew, eh
-	}
-	if vw > 0 && vh > 0 {
-		return vw, vh
-	}
-	return 0, 0
-}
-
 // acquireWriteIndex picks a buffer slot distinct from both displayedIdx (held
 // by the UI thread) and readyIdx (latest completed frame awaiting presentation).
 func (r *swRenderer) acquireWriteIndex() int {
@@ -320,8 +236,6 @@ func (r *swRenderer) publishWriteIndex(idx, w, h int) {
 }
 
 func (r *swRenderer) run(ready chan<- error) {
-	defer close(r.done)
-
 	adv := int32(1)
 	createParams := []mpv.RenderParam{
 		{Type: mpv.RenderParamAPIType, Data: unsafe.Pointer(&apiTypeSW[0])},
@@ -340,44 +254,12 @@ func (r *swRenderer) run(ready chan<- error) {
 	r.activeFormat.Store(int32(pixelFmt))
 
 	// Uses internal/mpv's singleton purego.NewCallback trampoline routed by ID.
-	rctx.SetUpdateCallback(func() {
-		r.signalWake()
-	})
+	rctx.SetUpdateCallback(r.signalWake)
 	ready <- nil
 
-	hasFrame := false
-	pendingFrame := false
-
-	for {
-		select {
-		case <-r.stop:
-			return
-		case <-r.wake:
-		}
-		select {
-		case <-r.stop:
-			return
-		default:
-		}
-
-		flags := rctx.Update()
-		forced := r.forceRedraw.Swap(false)
-		needRender := (flags & mpv.RenderUpdateFrame) != 0
-		if needRender {
-			pendingFrame = true
-		}
-		if !pendingFrame && !(forced && hasFrame) {
-			continue
-		}
-
-		w, h := r.targetSize()
-		if w <= 0 || h <= 0 {
-			continue
-		}
-
+	r.renderFrames(rctx, func(w, h int, blockTarget bool) bool {
 		writeIdx := r.acquireWriteIndex()
 		buf := &r.bufs[writeIdx]
-		blockTarget := !forced || needRender
 
 		var renderErr error
 		if pixelFmt == swFormatNV12 {
@@ -394,21 +276,11 @@ func (r *swRenderer) run(ready chan<- error) {
 		}
 
 		if renderErr != nil {
-			r.lastErrMu.Lock()
-			r.lastErr = renderErr
-			r.lastErrMu.Unlock()
-			continue
+			return false
 		}
-
 		r.publishWriteIndex(writeIdx, w, h)
-		rctx.ReportSwap()
-		pendingFrame = false
-		hasFrame = true
-		r.framesDrawn.Add(1)
-		if r.onFrame != nil {
-			r.onFrame()
-		}
-	}
+		return true
+	}, r.onFrame)
 }
 
 // probeSWFormat checks whether the loaded libmpv accepts NV12 for
@@ -478,13 +350,7 @@ func fillOpaqueAlpha(pix []byte) {
 }
 
 func clampRenderDim(v int) int {
-	if v <= 0 {
-		return 0
-	}
-	if v > maxRenderDim {
-		return maxRenderDim
-	}
-	return v
+	return min(max(v, 0), maxRenderDim)
 }
 
 func normalizeSWDim(w, h int) (int, int) {
@@ -493,15 +359,7 @@ func normalizeSWDim(w, h int) (int, int) {
 	if w <= 0 || h <= 0 {
 		return 0, 0
 	}
-	w &^= 1
-	h &^= 1
-	if w < 2 {
-		w = 2
-	}
-	if h < 2 {
-		h = 2
-	}
-	return w, h
+	return max(w&^1, 2), max(h&^1, 2)
 }
 
 func alignUp(v, align int) int {

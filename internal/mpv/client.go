@@ -47,10 +47,7 @@ func (c *Client) Handle() uintptr {
 
 // ptr returns the live handle or a descriptive error for op.
 func (c *Client) ptr(op string) (uintptr, error) {
-	if c == nil {
-		return 0, &Error{Code: ErrUninitialized, Op: op, Msg: ErrNilClient.Error()}
-	}
-	h := c.handle.Load()
+	h := c.Handle()
 	if h == 0 {
 		return 0, &Error{Code: ErrUninitialized, Op: op, Msg: ErrNilClient.Error()}
 	}
@@ -117,9 +114,8 @@ func (c *Client) Command(args ...string) error {
 	if err != nil {
 		return err
 	}
-	ptrs, keep := buildCStringArray(args)
+	ptrs := buildCStringArray(args)
 	err = checkErr("command", fns.Command(h, &ptrs[0]))
-	runtime.KeepAlive(keep)
 	runtime.KeepAlive(ptrs)
 	return err
 }
@@ -130,9 +126,8 @@ func (c *Client) CommandAsync(replyUserdata uint64, args ...string) error {
 	if err != nil {
 		return err
 	}
-	ptrs, keep := buildCStringArray(args)
+	ptrs := buildCStringArray(args)
 	err = checkErr("command_async", fns.CommandAsync(h, replyUserdata, &ptrs[0]))
-	runtime.KeepAlive(keep)
 	runtime.KeepAlive(ptrs)
 	return err
 }
@@ -158,43 +153,31 @@ func (c *Client) SetPropertyString(name, value string) error {
 
 // SetPropertyFlag sets a boolean property.
 func (c *Client) SetPropertyFlag(name string, value bool) error {
-	op := "set_property(" + name + ")"
-	h, err := c.ptr(op)
-	if err != nil {
-		return err
-	}
 	var v int32
 	if value {
 		v = 1
 	}
-	err = checkErr(op, fns.SetProperty(h, name, int32(FormatFlag), unsafe.Pointer(&v)))
-	runtime.KeepAlive(&v)
-	return err
+	return c.setProperty(name, FormatFlag, unsafe.Pointer(&v))
 }
 
 // SetPropertyInt64 sets an int64 property.
 func (c *Client) SetPropertyInt64(name string, value int64) error {
-	op := "set_property(" + name + ")"
-	h, err := c.ptr(op)
-	if err != nil {
-		return err
-	}
-	v := value
-	err = checkErr(op, fns.SetProperty(h, name, int32(FormatInt64), unsafe.Pointer(&v)))
-	runtime.KeepAlive(&v)
-	return err
+	return c.setProperty(name, FormatInt64, unsafe.Pointer(&value))
 }
 
 // SetPropertyFloat64 sets a float64 property.
 func (c *Client) SetPropertyFloat64(name string, value float64) error {
+	return c.setProperty(name, FormatDouble, unsafe.Pointer(&value))
+}
+
+func (c *Client) setProperty(name string, format Format, value unsafe.Pointer) error {
 	op := "set_property(" + name + ")"
 	h, err := c.ptr(op)
 	if err != nil {
 		return err
 	}
-	v := value
-	err = checkErr(op, fns.SetProperty(h, name, int32(FormatDouble), unsafe.Pointer(&v)))
-	runtime.KeepAlive(&v)
+	err = checkErr(op, fns.SetProperty(h, name, int32(format), value))
+	runtime.KeepAlive(value)
 	return err
 }
 
@@ -255,13 +238,8 @@ func (c *Client) GetPropertyString(name string) (string, error) {
 
 // GetPropertyFlag reads a boolean property.
 func (c *Client) GetPropertyFlag(name string) (bool, error) {
-	op := "get_property(" + name + ")"
-	h, err := c.ptr(op)
-	if err != nil {
-		return false, err
-	}
 	var v int32
-	if err := checkErr(op, fns.GetProperty(h, name, int32(FormatFlag), unsafe.Pointer(&v))); err != nil {
+	if err := c.getProperty(name, FormatFlag, unsafe.Pointer(&v)); err != nil {
 		return false, err
 	}
 	return v != 0, nil
@@ -269,13 +247,8 @@ func (c *Client) GetPropertyFlag(name string) (bool, error) {
 
 // GetPropertyInt64 reads an int64 property.
 func (c *Client) GetPropertyInt64(name string) (int64, error) {
-	op := "get_property(" + name + ")"
-	h, err := c.ptr(op)
-	if err != nil {
-		return 0, err
-	}
 	var v int64
-	if err := checkErr(op, fns.GetProperty(h, name, int32(FormatInt64), unsafe.Pointer(&v))); err != nil {
+	if err := c.getProperty(name, FormatInt64, unsafe.Pointer(&v)); err != nil {
 		return 0, err
 	}
 	return v, nil
@@ -283,13 +256,8 @@ func (c *Client) GetPropertyInt64(name string) (int64, error) {
 
 // GetPropertyFloat64 reads a float64 property.
 func (c *Client) GetPropertyFloat64(name string) (float64, error) {
-	op := "get_property(" + name + ")"
-	h, err := c.ptr(op)
-	if err != nil {
-		return 0, err
-	}
 	var v float64
-	if err := checkErr(op, fns.GetProperty(h, name, int32(FormatDouble), unsafe.Pointer(&v))); err != nil {
+	if err := c.getProperty(name, FormatDouble, unsafe.Pointer(&v)); err != nil {
 		return 0, err
 	}
 	return v, nil
@@ -299,17 +267,21 @@ func (c *Client) GetPropertyFloat64(name string) (float64, error) {
 // it into native Go values (nil, bool, int64, float64, string, []any,
 // map[string]any, []byte).
 func (c *Client) GetPropertyNode(name string) (any, error) {
-	op := "get_property(" + name + ")"
-	h, err := c.ptr(op)
-	if err != nil {
-		return nil, err
-	}
 	var node Node
-	if err := checkErr(op, fns.GetProperty(h, name, int32(FormatNode), unsafe.Pointer(&node))); err != nil {
+	if err := c.getProperty(name, FormatNode, unsafe.Pointer(&node)); err != nil {
 		return nil, err
 	}
 	defer fns.FreeNodeContents(&node)
 	return decodeNode(node), nil
+}
+
+func (c *Client) getProperty(name string, format Format, out unsafe.Pointer) error {
+	op := "get_property(" + name + ")"
+	h, err := c.ptr(op)
+	if err != nil {
+		return err
+	}
+	return checkErr(op, fns.GetProperty(h, name, int32(format), out))
 }
 
 // ObserveProperty requests property change events for name.
@@ -343,24 +315,18 @@ func (c *Client) RequestLogMessages(minLevel string) error {
 // WaitEvent waits for the next mpv event. timeout < 0 waits indefinitely, 0 polls.
 // It returns nil for nil or destroyed clients.
 func (c *Client) WaitEvent(timeout float64) *Event {
-	h, err := c.ptr("wait_event")
-	if err != nil {
+	h := c.Handle()
+	if h == 0 {
 		return nil
 	}
-	p := fns.WaitEvent(h, timeout)
-	if p == nil {
-		return nil
-	}
-	return (*Event)(p)
+	return (*Event)(fns.WaitEvent(h, timeout))
 }
 
 // Wakeup interrupts an active WaitEvent call.
 func (c *Client) Wakeup() {
-	h, err := c.ptr("wakeup")
-	if err != nil {
-		return
+	if h := c.Handle(); h != 0 {
+		fns.Wakeup(h)
 	}
-	fns.Wakeup(h)
 }
 
 // GoString copies a NUL-terminated C string from ptr.
@@ -432,17 +398,14 @@ func decodeNode(n Node) any {
 	}
 }
 
-func buildCStringArray(args []string) ([]*byte, [][]byte) {
-	bufs := make([][]byte, len(args))
+func buildCStringArray(args []string) []*byte {
 	ptrs := make([]*byte, len(args)+1)
 	for i, a := range args {
 		b := make([]byte, len(a)+1)
 		copy(b, a)
-		bufs[i] = b
 		ptrs[i] = &b[0]
 	}
-	ptrs[len(args)] = nil
-	return ptrs, bufs
+	return ptrs
 }
 
 // RenderContext wraps an mpv_render_context.

@@ -70,7 +70,6 @@ type demoApp struct {
 
 	lastActivity time.Time // last pointer movement or key press
 	lastNow      time.Time // c.Now() from the last frame (keeps tests on Tester's clock)
-	lastTouch    bool      // the last pointer input came from a finger
 	chromeShown  bool      // whether the last frame showed the controls
 	hudHot       bool      // pointer or keyboard focus in the control bar
 	focusPlay    bool      // give the play button the focus next frame (Tab)
@@ -311,33 +310,29 @@ func (a *demoApp) addSubtitle(path string) {
 	})
 }
 
-var videoFilter = mygo.FileFilter{Name: "Videos", Extensions: videoExtensions}
-
 func (a *demoApp) chooseVideo() {
-	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Parent:  a.win,
-			Title:   "Choose a Video",
-			Filters: []mygo.FileFilter{videoFilter, {Name: "All Files", Extensions: []string{"*"}}},
-		})
-		if err != nil || len(paths) == 0 {
-			return // canceled
-		}
-		a.post(func() { a.openPaths(paths[:1], true) })
-	}()
+	a.chooseFile("Choose a Video", []mygo.FileFilter{
+		{Name: "Videos", Extensions: videoExtensions},
+		{Name: "All Files", Extensions: []string{"*"}},
+	}, func(path string) { a.openPaths([]string{path}, true) })
 }
 
 func (a *demoApp) chooseSubtitles() {
+	a.chooseFile("Add Subtitles", []mygo.FileFilter{
+		{Name: "Subtitles", Extensions: []string{"srt", "ass", "ssa", "vtt", "sub", "sup"}},
+	}, a.addSubtitle)
+}
+
+func (a *demoApp) chooseFile(title string, filters []mygo.FileFilter, chosen func(string)) {
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent:  a.win,
-			Title:   "Add Subtitles",
-			Filters: []mygo.FileFilter{{Name: "Subtitles", Extensions: []string{"srt", "ass", "ssa", "vtt", "sub", "sup"}}},
+			Title:   title,
+			Filters: filters,
 		})
-		if err != nil || len(paths) == 0 {
-			return
+		if err == nil && len(paths) > 0 {
+			a.post(func() { chosen(paths[0]) })
 		}
-		a.post(func() { a.addSubtitle(paths[0]) })
 	}()
 }
 
@@ -350,11 +345,7 @@ func (a *demoApp) hasMedia(s player.Snapshot) bool {
 	if a.opening {
 		return true // what was opened counts at once, as libmpv gets to it
 	}
-	switch s.State {
-	case player.StateIdle, player.StateError:
-		return false
-	}
-	return true
+	return s.State != player.StateIdle && s.State != player.StateError
 }
 
 // seekable reports whether the media has a known length to seek in (live

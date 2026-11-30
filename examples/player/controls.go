@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -58,7 +59,7 @@ func (a *demoApp) seekRow(c *ui.Context, s player.Snapshot, now time.Time) {
 	// Until playback reports the position the user sought to, keep showing
 	// that position rather than the stale one.
 	if !a.scrubbing && !a.holdUntil.IsZero() {
-		if now.After(a.holdUntil) || absDiff(pos, a.scrubPos) < 0.75 {
+		if now.After(a.holdUntil) || math.Abs(pos-a.scrubPos) < 0.75 {
 			a.holdUntil = time.Time{}
 		} else {
 			pos = a.scrubPos
@@ -72,7 +73,7 @@ func (a *demoApp) seekRow(c *ui.Context, s player.Snapshot, now time.Time) {
 	if long {
 		clockW = 56
 	}
-	shownPos := time.Duration(pos * float64(time.Second))
+	shownPos := secs(pos)
 	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, formatClock(shownPos, long)).FontSize(12).FontFeatures("tnum").TextColor(hudMuted).
 			Width(clockW).SingleLine()
@@ -123,15 +124,11 @@ func (a *demoApp) seekBar(c *ui.Context, s player.Snapshot, pos, dur float64, no
 		}
 
 		hot := seekable && (bar.Hovered() || pressed || bar.Focused())
-		th := bar.AnimateTo("track", pick(hot, 6, 4), motionTrack)
-		knob := bar.AnimateTo("knob", pick(hot, 1, 0), motionTrack)
 		frac := float32(0)
 		if seekable {
 			frac = float32(min(max(val/dur, 0), 1))
 		}
-		bar.Draw(func(p *ui.Painter, r ui.Rect) {
-			drawTrack(p, r, pad, th, knob, frac, hudText)
-		})
+		drawSliderTrack(bar, pad, frac, hot, hudText)
 
 		// The time preview: under the pointer while hovering, at the
 		// thumb while dragging.
@@ -159,19 +156,23 @@ func tipSurface(c *ui.Context) ui.Color {
 	return ui.RGBA(20, 20, 24, 0.92)
 }
 
-// drawTrack paints a slider's track, filled up to frac, with a knob that
-// grows in as knob goes from 0 to 1.
-func drawTrack(p *ui.Painter, r ui.Rect, pad, th, knob, frac float32, fill ui.Color) {
-	x0, w := r.X+pad, r.W-2*pad
-	cy := r.Y + r.H/2
-	p.Fill(ui.Rect{X: x0, Y: cy - th/2, W: w, H: th}, hudTrack, th/2)
-	if frac > 0 {
-		p.Fill(ui.Rect{X: x0, Y: cy - th/2, W: max(w*frac, th), H: th}, fill, th/2)
-	}
-	if knob > 0.01 {
-		d := 12 * knob
-		p.Fill(ui.Rect{X: x0 + w*frac - d/2, Y: cy - d/2, W: d, H: d}, ui.RGB(255, 255, 255), d/2)
-	}
+// drawSliderTrack paints a slider's track and animates its thickness and
+// knob when the slider is hovered, pressed, or focused.
+func drawSliderTrack(bar ui.Element, pad, frac float32, hot bool, fill ui.Color) {
+	th := bar.AnimateTo("track", pick(hot, 6, 4), motionTrack)
+	knob := bar.AnimateTo("knob", pick(hot, 1, 0), motionTrack)
+	bar.Draw(func(p *ui.Painter, r ui.Rect) {
+		x0, w := r.X+pad, r.W-2*pad
+		cy := r.Y + r.H/2
+		p.Fill(ui.Rect{X: x0, Y: cy - th/2, W: w, H: th}, hudTrack, th/2)
+		if frac > 0 {
+			p.Fill(ui.Rect{X: x0, Y: cy - th/2, W: max(w*frac, th), H: th}, fill, th/2)
+		}
+		if knob > 0.01 {
+			d := 12 * knob
+			p.Fill(ui.Rect{X: x0 + w*frac - d/2, Y: cy - d/2, W: d, H: d}, ui.RGB(255, 255, 255), d/2)
+		}
+	})
 }
 
 // barFit decides which controls the bar has room for, giving up the least
@@ -182,7 +183,7 @@ type barFit struct{ volume, skip, speed, audio bool }
 
 func fitBar(l layout, audioMenu bool) barFit {
 	b := l.button
-	side := func(f barFit) float32 {
+	for _, f := range []barFit{{true, true, true, true}, {false, true, true, true}, {false, false, true, true}, {false, false, false, true}, {false, false, false, false}} {
 		left := b
 		if f.volume {
 			left += 2 + 88
@@ -194,16 +195,11 @@ func fitBar(l layout, audioMenu bool) barFit {
 		if f.speed {
 			right += b + 16
 		}
-		return max(left, right)
-	}
-	center := func(f barFit) float32 {
+		center := b + 6
 		if f.skip {
-			return 3*b + 6 + 12
+			center = 3*b + 6 + 12
 		}
-		return b + 6
-	}
-	for _, f := range []barFit{{true, true, true, true}, {false, true, true, true}, {false, false, true, true}, {false, false, false, true}, {false, false, false, false}} {
-		if 2*side(f)+center(f)+28 <= l.panelW {
+		if 2*max(left, right)+center+28 <= l.panelW {
 			return f
 		}
 	}
@@ -309,17 +305,12 @@ func (a *demoApp) volumeControls(c *ui.Context, s player.Snapshot, l layout, sli
 	}
 	a.volDragging = pressed
 	hot := bar.Hovered() || pressed || bar.Focused()
-	th := bar.AnimateTo("track", pick(hot, 6, 4), motionTrack)
-	knob := bar.AnimateTo("knob", pick(hot, 1, 0), motionTrack)
 	fill := hudText
 	if s.Muted && !pressed {
 		fill = hudMuted // the level comes back on unmute
 	}
 	fill = bar.AnimateColor("fill", fill, motionHover)
-	frac := float32(v / 100)
-	bar.Draw(func(p *ui.Painter, r ui.Rect) {
-		drawTrack(p, r, pad, th, knob, frac, fill)
-	})
+	drawSliderTrack(bar, pad, float32(v/100), hot, fill)
 }
 
 func (a *demoApp) speedMenu(c *ui.Context, s player.Snapshot, l layout) {
@@ -329,7 +320,7 @@ func (a *demoApp) speedMenu(c *ui.Context, s player.Snapshot, l layout) {
 	}
 	b := a.hudButton(c, "speed", "Playback Speed", "Playback speed", l.button).PaddingX(10)
 	color := hudText
-	if absDiff(s.Speed, 1) > 0.001 {
+	if math.Abs(s.Speed-1) > 0.001 {
 		color = c.Theme().Accent // not the normal speed: say so
 	}
 	b.Children(func() {
@@ -341,7 +332,7 @@ func (a *demoApp) speedMenu(c *ui.Context, s player.Snapshot, l layout) {
 
 // speedName names a speed in menus: "Normal" for 1×.
 func speedName(rate float64) string {
-	if absDiff(rate, 1) < 0.001 {
+	if math.Abs(rate-1) < 0.001 {
 		return "Normal"
 	}
 	return speedLabel(rate)
@@ -360,7 +351,7 @@ func nextSpeed(rate float64) float64 {
 func (a *demoApp) speedItems(m *ui.Menu, s player.Snapshot) {
 	for _, spd := range speeds {
 		name := speedName(spd)
-		if m.Item(name).ID(fmt.Sprintf("speed-%g", spd)).Checked(absDiff(s.Speed, spd) < 0.001).Chosen() {
+		if m.Item(name).ID(fmt.Sprintf("speed-%g", spd)).Checked(math.Abs(s.Speed-spd) < 0.001).Chosen() {
 			a.setSpeed(spd)
 		}
 	}
@@ -378,7 +369,6 @@ func (a *demoApp) moreMenu(c *ui.Context, s player.Snapshot, l layout, speed boo
 		// No submenus: a narrow window has no room beside the menu for one
 		// to open. Sections of choices where the window is tall enough,
 		// else one row each that steps to the next choice.
-		names := trackNames(audio)
 		if l.h >= 480 {
 			if speed {
 				m.Separator()
@@ -388,7 +378,7 @@ func (a *demoApp) moreMenu(c *ui.Context, s player.Snapshot, l layout, speed boo
 			if len(audio) > 0 {
 				m.Separator()
 				m.Item("Audio Track").ID("more-audio").Disabled(true)
-				a.audioItems(m, audio, names)
+				trackItems(m, audio, "aid", true, a.selectAudio)
 			}
 			return
 		}
@@ -401,6 +391,7 @@ func (a *demoApp) moreMenu(c *ui.Context, s player.Snapshot, l layout, speed boo
 			}
 		}
 		if len(audio) > 0 {
+			names := trackNames(audio)
 			cur := 0
 			for i, tr := range audio {
 				if tr.Selected {
@@ -415,15 +406,15 @@ func (a *demoApp) moreMenu(c *ui.Context, s player.Snapshot, l layout, speed boo
 }
 
 func (a *demoApp) audioMenu(c *ui.Context, audio []player.Track, l layout) {
-	names := trackNames(audio)
 	b := a.iconButton(c, "audio", iconAudioTrack, "Audio Track", "Audio track", l.button, 20)
-	b.PopoverMenuButton(func(m *ui.Menu) { a.audioItems(m, audio, names) }, a.menuOptions(&a.audioOpen))
+	b.PopoverMenuButton(func(m *ui.Menu) { trackItems(m, audio, "aid", true, a.selectAudio) }, a.menuOptions(&a.audioOpen))
 }
 
-func (a *demoApp) audioItems(m *ui.Menu, audio []player.Track, names []string) {
-	for i, tr := range audio {
-		if m.Item(names[i]).ID(fmt.Sprintf("aid-%d", tr.ID)).Checked(tr.Selected).Chosen() {
-			a.selectAudio(tr.ID)
+func trackItems(m *ui.Menu, tracks []player.Track, prefix string, showSelected bool, selectTrack func(int64)) {
+	names := trackNames(tracks)
+	for i, tr := range tracks {
+		if m.Item(names[i]).ID(fmt.Sprintf("%s-%d", prefix, tr.ID)).Checked(showSelected && tr.Selected).Chosen() {
+			selectTrack(tr.ID)
 		}
 	}
 }
@@ -435,18 +426,13 @@ func (a *demoApp) subtitleMenu(c *ui.Context, s player.Snapshot, subs []player.T
 	if on {
 		icon = iconSubtitlesOn
 	}
-	names := trackNames(subs)
 	b := a.iconButton(c, "subtitles", icon, "Subtitles", "Subtitles (C)", l.button, 20).KeyShortcuts(0, ui.KeyC)
 	b.PopoverMenuButton(func(m *ui.Menu) {
 		if len(subs) > 0 {
 			if m.Item("Off").ID("sid-off").Checked(!on).Chosen() && on {
 				a.toggleSubtitles(s, now)
 			}
-			for i, tr := range subs {
-				if m.Item(names[i]).ID(fmt.Sprintf("sid-%d", tr.ID)).Checked(on && tr.Selected).Chosen() {
-					a.selectSubtitles(tr.ID, now)
-				}
-			}
+			trackItems(m, subs, "sid", on, func(id int64) { a.selectSubtitles(id, now) })
 			m.Separator()
 		}
 		if m.Item("Add Subtitles…").ID("sid-add").Chosen() {
@@ -506,10 +492,3 @@ func pick(cond bool, yes, no float32) float32 {
 }
 
 func secs(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
-
-func absDiff(a, b float64) float64 {
-	if a > b {
-		return a - b
-	}
-	return b - a
-}

@@ -67,34 +67,26 @@ func (e *Error) Error() string {
 type EventID int32
 
 const (
-	EventNone             EventID = 0
-	EventShutdown         EventID = 1
-	EventLogMessage       EventID = 2
-	EventGetPropertyReply EventID = 3
-	EventSetPropertyReply EventID = 4
-	EventCommandReply     EventID = 5
-	EventStartFile        EventID = 6
-	EventEndFile          EventID = 7
-	EventFileLoaded       EventID = 8
-	EventClientMessage    EventID = 16
-	EventVideoReconfig    EventID = 17
-	EventAudioReconfig    EventID = 18
-	EventSeek             EventID = 20
-	EventPlaybackRestart  EventID = 21
-	EventPropertyChange   EventID = 22
-	EventQueueOverflow    EventID = 24
-	EventHook             EventID = 25
+	EventNone            EventID = 0
+	EventShutdown        EventID = 1
+	EventLogMessage      EventID = 2
+	EventCommandReply    EventID = 5
+	EventStartFile       EventID = 6
+	EventEndFile         EventID = 7
+	EventFileLoaded      EventID = 8
+	EventVideoReconfig   EventID = 17
+	EventSeek            EventID = 20
+	EventPlaybackRestart EventID = 21
+	EventPropertyChange  EventID = 22
 )
 
 // EndFileReason matches libmpv's mpv_end_file_reason enum.
 type EndFileReason int32
 
 const (
-	EndFileEOF      EndFileReason = 0
-	EndFileStop     EndFileReason = 2
-	EndFileQuit     EndFileReason = 3
-	EndFileError    EndFileReason = 4
-	EndFileRedirect EndFileReason = 5
+	EndFileEOF   EndFileReason = 0
+	EndFileStop  EndFileReason = 2
+	EndFileError EndFileReason = 4
 )
 
 // RenderParamType matches libmpv's mpv_render_param_type enum.
@@ -106,15 +98,8 @@ const (
 	RenderParamOpenGLInitParams   RenderParamType = 2
 	RenderParamOpenGLFBO          RenderParamType = 3
 	RenderParamFlipY              RenderParamType = 4
-	RenderParamDepth              RenderParamType = 5
-	RenderParamICCProfile         RenderParamType = 6
-	RenderParamAmbientLight       RenderParamType = 7
-	RenderParamX11Display         RenderParamType = 8
-	RenderParamWLDisplay          RenderParamType = 9
 	RenderParamAdvancedControl    RenderParamType = 10
-	RenderParamNextFrameInfo      RenderParamType = 11
 	RenderParamBlockForTargetTime RenderParamType = 12
-	RenderParamSkipRendering      RenderParamType = 13
 	RenderParamSWSize             RenderParamType = 17
 	RenderParamSWFormat           RenderParamType = 18
 	RenderParamSWStride           RenderParamType = 19

@@ -8,7 +8,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -78,7 +77,6 @@ var darwinGL struct {
 	glDeleteTextures         func(n int32, ids *uint32)
 	glBindTexture            func(target uint32, tex uint32)
 	glTexParameteri          func(target, pname uint32, param int32)
-	glFlush                  func()
 	glFinish                 func()
 	glGetString              func(name uint32) uintptr
 
@@ -197,7 +195,6 @@ func initDarwinGL() error {
 			{&darwinGL.glDeleteTextures, gl, "glDeleteTextures"},
 			{&darwinGL.glBindTexture, gl, "glBindTexture"},
 			{&darwinGL.glTexParameteri, gl, "glTexParameteri"},
-			{&darwinGL.glFlush, gl, "glFlush"},
 			{&darwinGL.glFinish, gl, "glFinish"},
 			{&darwinGL.glGetString, gl, "glGetString"},
 			{&darwinGL.cfNumberCreate, cf, "CFNumberCreate"},
@@ -236,26 +233,13 @@ type surfaceSlot struct {
 	surface uintptr
 	tex     uint32
 	fbo     uint32
-	w, h    int
 }
 
 type darwinRenderer struct {
 	client *mpv.Client
 	tex    *native.Texture
 
-	wake chan struct{}
-	stop chan struct{}
-	done chan struct{}
-
-	sizeMu       sync.Mutex
-	explicitW    int
-	explicitH    int
-	videoW       int
-	videoH       int
-	forceRedraw  atomic.Bool
-	framesDrawn  atomic.Uint64
-	lastRenderMu sync.Mutex
-	lastErr      error
+	renderWorker
 }
 
 func newRenderer(client *mpv.Client, _ func()) (*native.Texture, frameRenderer, error) {
@@ -263,55 +247,11 @@ func newRenderer(client *mpv.Client, _ func()) (*native.Texture, frameRenderer, 
 		return nil, nil, fmt.Errorf("player: macOS OpenGL/IOSurface init failed: %w", err)
 	}
 	tex := native.NewTexture()
-	r := &darwinRenderer{
-		client: client,
-		tex:    tex,
-		wake:   make(chan struct{}, 1),
-		stop:   make(chan struct{}),
-		done:   make(chan struct{}),
-	}
-	ready := make(chan error, 1)
-	go r.run(ready)
-	if err := <-ready; err != nil {
-		<-r.done
+	r := &darwinRenderer{client: client, tex: tex}
+	if err := r.start(false, r.run); err != nil {
 		return nil, nil, err
 	}
 	return tex, r, nil
-}
-
-func (r *darwinRenderer) SetViewportSize(w, h int) {
-	w = clampRenderDim(w)
-	h = clampRenderDim(h)
-	r.sizeMu.Lock()
-	changed := r.explicitW != w || r.explicitH != h
-	r.explicitW, r.explicitH = w, h
-	r.sizeMu.Unlock()
-	if changed {
-		r.forceRedraw.Store(true)
-		r.signalWake()
-	}
-}
-
-func (r *darwinRenderer) SetVideoSize(w, h int) {
-	w = clampRenderDim(w)
-	h = clampRenderDim(h)
-	r.sizeMu.Lock()
-	changed := r.videoW != w || r.videoH != h
-	r.videoW, r.videoH = w, h
-	r.sizeMu.Unlock()
-	if changed {
-		r.forceRedraw.Store(true)
-		r.signalWake()
-	}
-}
-
-func (r *darwinRenderer) RequestRedraw() {
-	r.forceRedraw.Store(true)
-	r.signalWake()
-}
-
-func (r *darwinRenderer) FramesRendered() uint64 {
-	return r.framesDrawn.Load()
 }
 
 func (r *darwinRenderer) FrameSize() (int, int) {
@@ -326,41 +266,7 @@ func (r *darwinRenderer) ImageSource() ui.ImageSource {
 	return r.tex
 }
 
-func (r *darwinRenderer) Close() {
-	select {
-	case <-r.stop:
-		return
-	default:
-		close(r.stop)
-	}
-	r.signalWake()
-	<-r.done
-}
-
-func (r *darwinRenderer) signalWake() {
-	select {
-	case r.wake <- struct{}{}:
-	default:
-	}
-}
-
-func (r *darwinRenderer) targetSize() (int, int) {
-	r.sizeMu.Lock()
-	ew, eh := r.explicitW, r.explicitH
-	vw, vh := r.videoW, r.videoH
-	r.sizeMu.Unlock()
-	if ew > 0 && eh > 0 {
-		return ew, eh
-	}
-	if vw > 0 && vh > 0 {
-		return vw, vh
-	}
-	return 0, 0
-}
-
 func (r *darwinRenderer) run(ready chan<- error) {
-	defer close(r.done)
-
 	// CGLContextObj is bound to the OS thread for the entire renderer lifetime.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -410,8 +316,6 @@ func (r *darwinRenderer) run(ready chan<- error) {
 	var pool []*surfaceSlot
 	var poolW, poolH int
 	var rrIdx int
-	hasFrame := false
-	pendingFrame := false
 
 	destroyPool := func() {
 		for _, s := range pool {
@@ -427,9 +331,7 @@ func (r *darwinRenderer) run(ready chan<- error) {
 		destroyPool()
 	}()
 
-	rctx.SetUpdateCallback(func() {
-		r.signalWake()
-	})
+	rctx.SetUpdateCallback(r.signalWake)
 	ready <- nil
 
 	acquireSlot := func(w, h int) (*surfaceSlot, error) {
@@ -456,39 +358,10 @@ func (r *darwinRenderer) run(ready chan<- error) {
 		return s, nil
 	}
 
-	for {
-		select {
-		case <-r.stop:
-			return
-		case <-r.wake:
-		}
-		select {
-		case <-r.stop:
-			return
-		default:
-		}
-
-		flags := rctx.Update()
-		forced := r.forceRedraw.Swap(false)
-		needRender := (flags & mpv.RenderUpdateFrame) != 0
-		if needRender {
-			pendingFrame = true
-		}
-		if !pendingFrame && !(forced && hasFrame) {
-			continue
-		}
-
-		w, h := r.targetSize()
-		if w <= 0 || h <= 0 {
-			continue
-		}
-
+	r.renderFrames(rctx, func(w, h int, _ bool) bool {
 		slot, err := acquireSlot(w, h)
 		if err != nil {
-			r.lastRenderMu.Lock()
-			r.lastErr = err
-			r.lastRenderMu.Unlock()
-			continue
+			return false
 		}
 
 		fbo := mpv.OpenGLFBO{
@@ -510,10 +383,7 @@ func (r *darwinRenderer) run(ready chan<- error) {
 		runtime.KeepAlive(&fbo)
 		runtime.KeepAlive(&flipY)
 		if err != nil {
-			r.lastRenderMu.Lock()
-			r.lastErr = err
-			r.lastRenderMu.Unlock()
-			continue
+			return false
 		}
 
 		// Finish OpenGL rendering so the IOSurface backing memory is fully
@@ -523,11 +393,8 @@ func (r *darwinRenderer) run(ready chan<- error) {
 		// Present takes ownership of one CF reference to the IOSurfaceRef.
 		darwinGL.cfRetain(slot.surface)
 		r.tex.Present(slot.surface)
-		rctx.ReportSwap()
-		pendingFrame = false
-		hasFrame = true
-		r.framesDrawn.Add(1)
-	}
+		return true
+	}, nil)
 }
 
 func createCGLContext() (uintptr, bool, error) {
@@ -686,8 +553,6 @@ func createSlot(cglCtx uintptr, w, h int) (*surfaceSlot, error) {
 		surface: surf,
 		tex:     tex,
 		fbo:     fbo,
-		w:       w,
-		h:       h,
 	}, nil
 }
 

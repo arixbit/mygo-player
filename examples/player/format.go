@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,10 +17,7 @@ import (
 // formatClock formats a playback time. Times of media an hour or longer
 // always show hours, so the labels keep their width as the clock runs.
 func formatClock(d time.Duration, withHours bool) string {
-	if d < 0 {
-		d = 0
-	}
-	sec := int(d / time.Second)
+	sec := int(max(d, 0) / time.Second)
 	h, m, s := sec/3600, (sec%3600)/60, sec%60
 	if h > 0 || withHours {
 		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
@@ -30,12 +28,8 @@ func formatClock(d time.Duration, withHours bool) string {
 // formatRemaining formats the time left, as Apple's players show it at the
 // end of the seek bar.
 func formatRemaining(pos, dur time.Duration) string {
-	left := dur - pos
-	if left < 0 {
-		left = 0
-	}
 	// Round up, so the label reaches 0:00 exactly when playback ends.
-	left = (left + time.Second - 1).Truncate(time.Second)
+	left := (max(dur-pos, 0) + time.Second - 1).Truncate(time.Second)
 	return "-" + formatClock(left, dur >= time.Hour)
 }
 
@@ -86,11 +80,6 @@ var subtitleExts = map[string]bool{
 	".srt": true, ".ass": true, ".ssa": true, ".vtt": true, ".sub": true, ".sup": true, ".idx": true,
 }
 
-// isSubtitleFile reports whether path names a subtitle file by extension.
-func isSubtitleFile(path string) bool {
-	return subtitleExts[strings.ToLower(filepath.Ext(path))]
-}
-
 // videoExtensions are the extensions of media files the player opens from a
 // drop without asking: video, and audio, which libmpv plays too.
 var videoExtensions = []string{
@@ -99,23 +88,15 @@ var videoExtensions = []string{
 	"mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma", "alac", "aiff", "ape",
 }
 
-var videoExts = func() map[string]bool {
-	m := map[string]bool{}
-	for _, e := range videoExtensions {
-		m["."+e] = true
-	}
-	return m
-}()
-
 // splitDropped sorts dropped or opened paths into the first media file, the
 // first file that is neither media nor subtitles, and the subtitle files.
 func splitDropped(paths []string) (video, other string, subs []string) {
 	for _, p := range paths {
 		ext := strings.ToLower(filepath.Ext(p))
 		switch {
-		case isSubtitleFile(p):
+		case subtitleExts[ext]:
 			subs = append(subs, p)
-		case videoExts[ext] || strings.Contains(p, "://"):
+		case slices.Contains(videoExtensions, strings.TrimPrefix(ext, ".")) || strings.Contains(p, "://"):
 			if video == "" {
 				video = p
 			}

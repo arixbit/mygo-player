@@ -452,12 +452,7 @@ func (p *Player) resetMediaLocked() {
 // the beginning: with KeepOpen (default) it seeks back to 0; with
 // KeepOpen=false (file already unloaded) it reloads the last opened target.
 func (p *Player) Play() error {
-	p.cmdMu.Lock()
-	defer p.cmdMu.Unlock()
-	if p.closed.Load() {
-		return ErrClosed
-	}
-	return p.playLocked()
+	return p.withCommand(p.playLocked)
 }
 
 // playLocked is Play. Caller holds cmdMu.
@@ -490,12 +485,7 @@ func (p *Player) playLocked() error {
 
 // Pause pauses playback.
 func (p *Player) Pause() error {
-	p.cmdMu.Lock()
-	defer p.cmdMu.Unlock()
-	if p.closed.Load() {
-		return ErrClosed
-	}
-	return p.client.SetPropertyFlag("pause", true)
+	return p.withCommand(func() error { return p.client.SetPropertyFlag("pause", true) })
 }
 
 // TogglePause switches between playing and paused states. When playback is
@@ -525,72 +515,40 @@ func (p *Player) TogglePause() error {
 // Snapshot field (EOF, position, duration, buffering, title, video size,
 // track IDs, tracks and error).
 func (p *Player) Stop() error {
-	p.cmdMu.Lock()
-	if p.closed.Load() {
-		p.cmdMu.Unlock()
-		return ErrClosed
-	}
-	err := p.client.Command("stop")
-	if err == nil {
+	return p.commandAndNotify(func() error {
+		if err := p.client.Command("stop"); err != nil {
+			return err
+		}
 		p.mu.Lock()
 		p.fileLoaded = false
 		p.resetMediaLocked()
 		p.snap.State = StateIdle
 		p.mu.Unlock()
-	}
-	p.cmdMu.Unlock()
-	if err == nil {
-		p.notifyUI()
-	}
-	return err
+		return nil
+	})
 }
 
 // Seek seeks to an absolute playback timestamp.
 func (p *Player) Seek(pos time.Duration) error {
-	p.cmdMu.Lock()
-	defer p.cmdMu.Unlock()
-	if p.closed.Load() {
-		return ErrClosed
-	}
-	if pos < 0 {
-		pos = 0
-	}
-	p.posForce.Store(true)
-	return p.client.Command("seek", strconv.FormatFloat(pos.Seconds(), 'f', 3, 64), "absolute+exact")
+	return p.positionCommand("seek", strconv.FormatFloat(max(pos, 0).Seconds(), 'f', 3, 64), "absolute+exact")
 }
 
 // SeekRelative seeks forward (positive) or backward (negative) by delta.
 func (p *Player) SeekRelative(delta time.Duration) error {
-	p.cmdMu.Lock()
-	defer p.cmdMu.Unlock()
-	if p.closed.Load() {
-		return ErrClosed
-	}
-	p.posForce.Store(true)
-	return p.client.Command("seek", strconv.FormatFloat(delta.Seconds(), 'f', 3, 64), "relative")
+	return p.positionCommand("seek", strconv.FormatFloat(delta.Seconds(), 'f', 3, 64), "relative")
 }
 
 // SetVolume sets playback volume (typically 0..100).
 func (p *Player) SetVolume(v float64) error {
-	p.cmdMu.Lock()
-	defer p.cmdMu.Unlock()
-	if p.closed.Load() {
-		return ErrClosed
-	}
 	if v < 0 {
 		v = 0
 	}
-	return p.client.SetPropertyFloat64("volume", v)
+	return p.withCommand(func() error { return p.client.SetPropertyFloat64("volume", v) })
 }
 
 // SetMuted mutes or unmutes audio output.
 func (p *Player) SetMuted(muted bool) error {
-	p.cmdMu.Lock()
-	defer p.cmdMu.Unlock()
-	if p.closed.Load() {
-		return ErrClosed
-	}
-	return p.client.SetPropertyFlag("mute", muted)
+	return p.withCommand(func() error { return p.client.SetPropertyFlag("mute", muted) })
 }
 
 // ToggleMute mutes or unmutes audio output based on libmpv's current state
@@ -632,18 +590,11 @@ func (p *Player) SetSpeed(rate float64) error {
 
 // SetLoop enables or disables infinite looping of the current file.
 func (p *Player) SetLoop(loop bool) error {
-	p.cmdMu.Lock()
-	defer p.cmdMu.Unlock()
-	if p.closed.Load() {
-		return ErrClosed
-	}
 	if loop {
-		return p.client.SetPropertyString("loop-file", "inf")
+		return p.SetPropertyString("loop-file", "inf")
 	}
-	return p.client.SetPropertyString("loop-file", "no")
+	return p.SetPropertyString("loop-file", "no")
 }
-
-// --- M2: Tracks (Audio & Subtitles), External Subtitles, HTTP Headers, Hardware Decoding ---
 
 // Tracks returns all tracks reported by libmpv for the current file.
 func (p *Player) Tracks() []Track {
@@ -667,61 +618,40 @@ func (p *Player) VideoTracks() []Track {
 
 // SelectAudioTrack switches to the audio track with the given mpv track ID.
 func (p *Player) SelectAudioTrack(id int64) error {
-	return p.do(func() error {
-		if err := p.client.SetPropertyInt64("aid", id); err != nil {
-			return err
-		}
-		p.refreshTracks()
-		return nil
-	}, true)
+	return p.changeTracks(func() error { return p.client.SetPropertyInt64("aid", id) }, false)
 }
 
 // DisableAudioTrack disables audio playback ("aid=no").
 func (p *Player) DisableAudioTrack() error {
-	return p.do(func() error {
-		if err := p.client.SetPropertyString("aid", "no"); err != nil {
-			return err
-		}
-		p.refreshTracks()
-		return nil
-	}, true)
+	return p.changeTracks(func() error { return p.client.SetPropertyString("aid", "no") }, false)
 }
 
 // SelectSubtitleTrack switches to the embedded or external subtitle track with
 // the given mpv track ID and ensures subtitle visibility is enabled.
 func (p *Player) SelectSubtitleTrack(id int64) error {
-	return p.do(func() error {
+	return p.changeTracks(func() error {
 		if err := p.client.SetPropertyInt64("sid", id); err != nil {
 			return err
 		}
 		_ = p.client.SetPropertyFlag("sub-visibility", true)
-		p.refreshTracks()
-		p.renderer.RequestRedraw()
 		return nil
 	}, true)
 }
 
 // DisableSubtitleTrack turns off subtitle track selection ("sid=no").
 func (p *Player) DisableSubtitleTrack() error {
-	return p.do(func() error {
-		if err := p.client.SetPropertyString("sid", "no"); err != nil {
-			return err
-		}
-		p.refreshTracks()
-		p.renderer.RequestRedraw()
-		return nil
-	}, true)
+	return p.changeTracks(func() error { return p.client.SetPropertyString("sid", "no") }, true)
 }
 
 // SetSubtitleVisible toggles subtitle rendering without changing the selected track.
 func (p *Player) SetSubtitleVisible(visible bool) error {
-	return p.do(func() error {
+	return p.withCommand(func() error {
 		if err := p.client.SetPropertyFlag("sub-visibility", visible); err != nil {
 			return err
 		}
 		p.renderer.RequestRedraw()
 		return nil
-	}, false)
+	})
 }
 
 // AddSubtitleFile attaches an external subtitle file (SRT, ASS/SSA, WebVTT, SUP, etc.).
@@ -734,31 +664,43 @@ func (p *Player) AddSubtitleFile(path string, flags ...SubtitleFlag) error {
 	if len(flags) > 0 && flags[0] != "" {
 		flag = flags[0]
 	}
-	return p.do(func() error {
+	return p.changeTracks(func() error {
 		if err := p.client.Command("sub-add", path, string(flag)); err != nil {
 			return err
 		}
 		if flag == SubtitleSelect {
 			_ = p.client.SetPropertyFlag("sub-visibility", true)
 		}
-		p.refreshTracks()
-		p.renderer.RequestRedraw()
 		return nil
 	}, true)
 }
 
-// do runs fn under cmdMu (returning ErrClosed once closed) and, when notify
-// is set and fn succeeded, notifies observers after releasing cmdMu so
-// OnStateChange callbacks may safely call back into the Player.
-func (p *Player) do(fn func() error, notify bool) error {
+func (p *Player) changeTracks(change func() error, redraw bool) error {
+	return p.commandAndNotify(func() error {
+		if err := change(); err != nil {
+			return err
+		}
+		p.refreshTracks()
+		if redraw {
+			p.renderer.RequestRedraw()
+		}
+		return nil
+	})
+}
+
+func (p *Player) withCommand(fn func() error) error {
 	p.cmdMu.Lock()
+	defer p.cmdMu.Unlock()
 	if p.closed.Load() {
-		p.cmdMu.Unlock()
 		return ErrClosed
 	}
-	err := fn()
-	p.cmdMu.Unlock()
-	if err == nil && notify {
+	return fn()
+}
+
+// commandAndNotify notifies observers outside cmdMu so callbacks may call Player methods.
+func (p *Player) commandAndNotify(fn func() error) error {
+	err := p.withCommand(fn)
+	if err == nil {
 		p.notifyUI()
 	}
 	return err
@@ -802,15 +744,10 @@ func (p *Player) SetReferrer(ref string) error {
 // SetHWDec dynamically updates the hardware decoding mode (e.g. HWDecAutoSafe,
 // HWDecAutoCopy, HWDecVideoToolbox, HWDecD3D11VACopy, HWDecNone).
 func (p *Player) SetHWDec(mode HWDecMode) error {
-	p.cmdMu.Lock()
-	defer p.cmdMu.Unlock()
-	if p.closed.Load() {
-		return ErrClosed
-	}
 	if mode == "" {
 		mode = defaultHWDec()
 	}
-	return p.client.SetPropertyString("hwdec", string(mode))
+	return p.SetPropertyString("hwdec", string(mode))
 }
 
 // CurrentHWDec returns the active hardware decoder reported by libmpv
@@ -821,12 +758,7 @@ func (p *Player) CurrentHWDec() string {
 
 // SetPropertyString is an escape hatch for setting an arbitrary libmpv property.
 func (p *Player) SetPropertyString(name, value string) error {
-	p.cmdMu.Lock()
-	defer p.cmdMu.Unlock()
-	if p.closed.Load() {
-		return ErrClosed
-	}
-	return p.client.SetPropertyString(name, value)
+	return p.withCommand(func() error { return p.client.SetPropertyString(name, value) })
 }
 
 // GetPropertyString is an escape hatch for querying an arbitrary libmpv property.
@@ -846,7 +778,7 @@ func (p *Player) GetPropertyString(name string) (string, error) {
 // afterwards), optionally requests a redraw of the current frame, and
 // notifies observers outside cmdMu.
 func (p *Player) tune(apply func() error, update func(*Snapshot), redraw bool) error {
-	return p.do(func() error {
+	return p.commandAndNotify(func() error {
 		if err := apply(); err != nil {
 			return err
 		}
@@ -859,7 +791,7 @@ func (p *Player) tune(apply func() error, update func(*Snapshot), redraw bool) e
 			p.renderer.RequestRedraw()
 		}
 		return nil
-	}, true)
+	})
 }
 
 // SetSubtitleDelay shifts subtitle timing by d (positive shows subtitles
@@ -931,19 +863,20 @@ func (p *Player) SetPanscan(v float64) error {
 
 // FrameStep pauses playback and advances exactly one video frame.
 func (p *Player) FrameStep() error {
-	return p.do(func() error {
-		p.posForce.Store(true)
-		return p.client.Command("frame-step")
-	}, false)
+	return p.positionCommand("frame-step")
 }
 
 // FrameBackStep pauses playback and steps back exactly one video frame
 // (requires a seekable source; it is slower than FrameStep).
 func (p *Player) FrameBackStep() error {
-	return p.do(func() error {
+	return p.positionCommand("frame-back-step")
+}
+
+func (p *Player) positionCommand(args ...string) error {
+	return p.withCommand(func() error {
 		p.posForce.Store(true)
-		return p.client.Command("frame-back-step")
-	}, false)
+		return p.client.Command(args...)
+	})
 }
 
 // Close shuts down the render context, event loop, and libmpv instance cleanly.

@@ -18,6 +18,7 @@ jobs:
 
       - name: Check build scripts syntax
         run: |
+          bash -n scripts/build-libmpv-common.sh
           bash -n scripts/build-libmpv-macos.sh
           bash -n scripts/build-libmpv-windows.sh
           bash -n scripts/build-libmpv-linux.sh

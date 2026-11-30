@@ -342,24 +342,18 @@ jobs:
             -release "${{ steps.meta.outputs.url }}"
             -out dist/release
           )
-          if [[ -f artifacts/libmpv-darwin-arm64.dylib ]]; then
-            ARGS+=(-file "darwin-arm64=artifacts/libmpv-darwin-arm64.dylib")
-          fi
-          if [[ -f artifacts/libmpv-darwin-amd64.dylib ]]; then
-            ARGS+=(-file "darwin-amd64=artifacts/libmpv-darwin-amd64.dylib")
-          fi
-          if [[ -f artifacts/mpv-2-windows-amd64.dll ]]; then
-            ARGS+=(-file "windows-amd64=artifacts/mpv-2-windows-amd64.dll")
-          fi
-          if [[ -f artifacts/mpv-2-windows-arm64.dll ]]; then
-            ARGS+=(-file "windows-arm64=artifacts/mpv-2-windows-arm64.dll")
-          fi
-          if [[ -f artifacts/libmpv-linux-amd64.so ]]; then
-            ARGS+=(-file "linux-amd64=artifacts/libmpv-linux-amd64.so")
-          fi
-          if [[ -f artifacts/libmpv-linux-arm64.so ]]; then
-            ARGS+=(-file "linux-arm64=artifacts/libmpv-linux-arm64.so")
-          fi
+          for asset in \
+            darwin-arm64=libmpv-darwin-arm64.dylib \
+            darwin-amd64=libmpv-darwin-amd64.dylib \
+            windows-amd64=mpv-2-windows-amd64.dll \
+            windows-arm64=mpv-2-windows-arm64.dll \
+            linux-amd64=libmpv-linux-amd64.so \
+            linux-arm64=libmpv-linux-arm64.so; do
+            path="artifacts/${asset#*=}"
+            if [[ -f "$path" ]]; then
+              ARGS+=(-file "${asset%%=*}=$path")
+            fi
+          done
           go run ./scripts/update-manifest "${ARGS[@]}"
           cat mygo-plugin.json
 

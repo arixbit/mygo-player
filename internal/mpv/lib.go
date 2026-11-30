@@ -15,29 +15,27 @@ import (
 
 // libFuncs holds the dynamically bound C functions of libmpv.
 type libFuncs struct {
-	ClientAPIVersion func() uint64                                                                                 `ffi:"mpv_client_api_version"`
-	ErrorString      func(err int32) string                                                                        `ffi:"mpv_error_string"`
-	Free             func(data unsafe.Pointer)                                                                     `ffi:"mpv_free"`
-	Create           func() uintptr                                                                                `ffi:"mpv_create"`
-	Initialize       func(ctx uintptr) int32                                                                       `ffi:"mpv_initialize"`
-	TerminateDestroy func(ctx uintptr)                                                                             `ffi:"mpv_terminate_destroy"`
-	SetOption        func(ctx uintptr, name string, format int32, data unsafe.Pointer) int32                       `ffi:"mpv_set_option"`
-	SetOptionString  func(ctx uintptr, name string, data string) int32                                             `ffi:"mpv_set_option_string"`
-	Command          func(ctx uintptr, args **byte) int32                                                          `ffi:"mpv_command"`
-	CommandAsync     func(ctx uintptr, replyUserdata uint64, args **byte) int32                                    `ffi:"mpv_command_async"`
-	CommandString    func(ctx uintptr, args string) int32                                                          `ffi:"mpv_command_string"`
-	CommandNode      func(ctx uintptr, args *Node, result *Node) int32                                             `ffi:"mpv_command_node"`
-	SetProperty      func(ctx uintptr, name string, format int32, data unsafe.Pointer) int32                       `ffi:"mpv_set_property"`
-	SetPropertyStr   func(ctx uintptr, name string, data string) int32                                             `ffi:"mpv_set_property_string"`
-	SetPropertyAsync func(ctx uintptr, replyUserdata uint64, name string, format int32, data unsafe.Pointer) int32 `ffi:"mpv_set_property_async"`
-	GetProperty      func(ctx uintptr, name string, format int32, data unsafe.Pointer) int32                       `ffi:"mpv_get_property"`
-	GetPropertyStr   func(ctx uintptr, name string) unsafe.Pointer                                                 `ffi:"mpv_get_property_string"`
-	FreeNodeContents func(node *Node)                                                                              `ffi:"mpv_free_node_contents"`
-	ObserveProperty  func(ctx uintptr, replyUserdata uint64, name string, format int32) int32                      `ffi:"mpv_observe_property"`
-	UnobserveProp    func(ctx uintptr, registeredReplyUserdata uint64) int32                                       `ffi:"mpv_unobserve_property"`
-	RequestLogMsgs   func(ctx uintptr, minLevel string) int32                                                      `ffi:"mpv_request_log_messages"`
-	WaitEvent        func(ctx uintptr, timeout float64) unsafe.Pointer                                             `ffi:"mpv_wait_event"`
-	Wakeup           func(ctx uintptr)                                                                             `ffi:"mpv_wakeup"`
+	ClientAPIVersion func() uint64                                                            `ffi:"mpv_client_api_version"`
+	ErrorString      func(err int32) string                                                   `ffi:"mpv_error_string"`
+	Free             func(data unsafe.Pointer)                                                `ffi:"mpv_free"`
+	Create           func() uintptr                                                           `ffi:"mpv_create"`
+	Initialize       func(ctx uintptr) int32                                                  `ffi:"mpv_initialize"`
+	TerminateDestroy func(ctx uintptr)                                                        `ffi:"mpv_terminate_destroy"`
+	SetOption        func(ctx uintptr, name string, format int32, data unsafe.Pointer) int32  `ffi:"mpv_set_option"`
+	SetOptionString  func(ctx uintptr, name string, data string) int32                        `ffi:"mpv_set_option_string"`
+	Command          func(ctx uintptr, args **byte) int32                                     `ffi:"mpv_command"`
+	CommandAsync     func(ctx uintptr, replyUserdata uint64, args **byte) int32               `ffi:"mpv_command_async"`
+	CommandString    func(ctx uintptr, args string) int32                                     `ffi:"mpv_command_string"`
+	SetProperty      func(ctx uintptr, name string, format int32, data unsafe.Pointer) int32  `ffi:"mpv_set_property"`
+	SetPropertyStr   func(ctx uintptr, name string, data string) int32                        `ffi:"mpv_set_property_string"`
+	GetProperty      func(ctx uintptr, name string, format int32, data unsafe.Pointer) int32  `ffi:"mpv_get_property"`
+	GetPropertyStr   func(ctx uintptr, name string) unsafe.Pointer                            `ffi:"mpv_get_property_string"`
+	FreeNodeContents func(node *Node)                                                         `ffi:"mpv_free_node_contents"`
+	ObserveProperty  func(ctx uintptr, replyUserdata uint64, name string, format int32) int32 `ffi:"mpv_observe_property"`
+	UnobserveProp    func(ctx uintptr, registeredReplyUserdata uint64) int32                  `ffi:"mpv_unobserve_property"`
+	RequestLogMsgs   func(ctx uintptr, minLevel string) int32                                 `ffi:"mpv_request_log_messages"`
+	WaitEvent        func(ctx uintptr, timeout float64) unsafe.Pointer                        `ffi:"mpv_wait_event"`
+	Wakeup           func(ctx uintptr)                                                        `ffi:"mpv_wakeup"`
 
 	RenderContextCreate            func(res *uintptr, ctx uintptr, params *RenderParam) int32 `ffi:"mpv_render_context_create"`
 	RenderContextSetUpdateCallback func(rctx uintptr, callback uintptr, callbackCtx uintptr)  `ffi:"mpv_render_context_set_update_callback"`
@@ -84,8 +82,15 @@ func SetLibraryPath(path string) {
 // .mygo/native, and mygo-plugin.json published builds), falling back to
 // standard local development paths in unpackaged runs.
 func LibraryPath() (string, error) {
+	path, _, err := resolveLibrary()
+	return path, err
+}
+
+// resolveLibrary returns the FFI loader for manifest-based paths. Overrides and
+// system fallbacks are bound directly by path.
+func resolveLibrary() (string, *ffi.Library, error) {
 	if !platformSupported {
-		return "", fmt.Errorf("mpv: %s/%s: %w", runtime.GOOS, runtime.GOARCH, errors.ErrUnsupported)
+		return "", nil, fmt.Errorf("mpv: %s/%s: %w", runtime.GOOS, runtime.GOARCH, errors.ErrUnsupported)
 	}
 	loaderMu.Lock()
 	p := customPath
@@ -94,19 +99,20 @@ func LibraryPath() (string, error) {
 	loaderMu.Unlock()
 
 	if p != "" {
-		return filepath.Abs(p)
+		path, err := filepath.Abs(p)
+		return path, nil, err
 	}
-	lib := newFFILib(m, dir)
+	lib := ffi.New("mpv", m).From(dir)
 	path, err := lib.Path()
 	if err == nil {
-		return path, nil
+		return path, lib, nil
 	}
 	if !mygo.App.IsPackaged() && os.Getenv(ffi.EnvVar("mpv")) == "" {
 		if sysPath := findDevSystemLib(dir); sysPath != "" {
-			return sysPath, nil
+			return sysPath, nil, nil
 		}
 	}
-	return "", fmt.Errorf("mpv: %w (set %s=/path/to/%s or install libmpv)", err, ffi.EnvVar("mpv"), defaultLibFileName())
+	return "", nil, fmt.Errorf("mpv: %w (set %s=/path/to/%s or install libmpv)", err, ffi.EnvVar("mpv"), defaultLibFileName())
 }
 
 // Load loads libmpv and binds its C symbols. A successful load is cached for
@@ -118,8 +124,16 @@ func Load() error {
 	if loaded {
 		return nil
 	}
-	path, bound, err := loadLibrary()
+	path, lib, err := resolveLibrary()
 	if err != nil {
+		return err
+	}
+	var bound libFuncs
+	if lib != nil {
+		if err := lib.Bind(&bound); err != nil {
+			return fmt.Errorf("mpv: %w", err)
+		}
+	} else if err := bindPathWithFFI(path, &bound); err != nil {
 		return err
 	}
 	// Publish symbols only after a complete, successful bind so a failed
@@ -128,47 +142,6 @@ func Load() error {
 	loadedPath = path
 	loaded = true
 	return nil
-}
-
-func loadLibrary() (string, libFuncs, error) {
-	var bound libFuncs
-	if !platformSupported {
-		return "", bound, fmt.Errorf("mpv: %s/%s: %w", runtime.GOOS, runtime.GOARCH, errors.ErrUnsupported)
-	}
-	loaderMu.Lock()
-	p := customPath
-	m := manifest
-	dir := packageDir
-	loaderMu.Unlock()
-
-	if p != "" {
-		abs, err := filepath.Abs(p)
-		if err != nil {
-			return "", bound, err
-		}
-		if err := bindPathWithFFI(abs, &bound); err != nil {
-			return "", bound, err
-		}
-		return abs, bound, nil
-	}
-
-	lib := newFFILib(m, dir)
-	path, err := lib.Path()
-	if err == nil {
-		if err := lib.Bind(&bound); err != nil {
-			return "", bound, fmt.Errorf("mpv: %w", err)
-		}
-		return path, bound, nil
-	}
-	if !mygo.App.IsPackaged() && os.Getenv(ffi.EnvVar("mpv")) == "" {
-		if sysPath := findDevSystemLib(dir); sysPath != "" {
-			if err := bindPathWithFFI(sysPath, &bound); err != nil {
-				return "", bound, err
-			}
-			return sysPath, bound, nil
-		}
-	}
-	return "", bound, fmt.Errorf("mpv: %w (set %s=/path/to/%s or install libmpv)", err, ffi.EnvVar("mpv"), defaultLibFileName())
 }
 
 // LoadedPath returns the path of the loaded libmpv library, if Load succeeded.
@@ -229,14 +202,6 @@ func ClientAPIVersion() (major, minor uint32, err error) {
 	}
 	v := fns.ClientAPIVersion()
 	return uint32(v >> 16), uint32(v & 0xffff), nil
-}
-
-func newFFILib(m []byte, dir string) *ffi.Library {
-	lib := ffi.New("mpv", m)
-	if dir != "" {
-		lib.From(dir)
-	}
-	return lib
 }
 
 func defaultLibFileName() string {

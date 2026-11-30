@@ -51,5 +51,5 @@ FTL, or Zlib-compatible libraries:
 
 Full corresponding source code versions and exact configure flags used to build
 each published `libmpv` release artifact are recorded in
-`scripts/build-libmpv-macos.sh`, `scripts/build-libmpv-windows.sh`, and
-`scripts/build-libmpv-linux.sh`, and attached to each GitHub Release.
+`scripts/build-libmpv-common.sh` and the platform build scripts listed above,
+and attached to each GitHub Release.

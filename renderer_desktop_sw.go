@@ -1,8 +1,10 @@
-//go:build windows
+//go:build windows || (linux && !android)
 
 package player
 
 import (
+	"runtime"
+
 	"github.com/egoist/mygo/native"
 
 	"github.com/arixbit/mygo-player/internal/mpv"
@@ -10,7 +12,12 @@ import (
 
 func defaultHWDec() HWDecMode { return HWDecAutoCopy }
 
-func defaultAudioOutput() string { return "wasapi" }
+func defaultAudioOutput() string {
+	if runtime.GOOS == "windows" {
+		return "wasapi"
+	}
+	return ""
+}
 
 func newRenderer(client *mpv.Client, onFrame func()) (*native.Texture, frameRenderer, error) {
 	r, err := newSWRenderer(client, onFrame)

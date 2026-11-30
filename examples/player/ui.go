@@ -55,10 +55,6 @@ func newLayout(c *ui.Context) layout {
 	return l
 }
 
-// fits reports whether the control bar is at least w wide at the 36 DIP
-// control size, scaling up for touch-sized controls.
-func (l layout) fits(w float32) bool { return l.panelW >= w*l.button/36 }
-
 func (a *demoApp) view(c *ui.Context) {
 	now := c.Now()
 	a.lastNow = now
@@ -75,23 +71,7 @@ func (a *demoApp) view(c *ui.Context) {
 	a.shortcuts(c, snap, has, now)
 
 	root := ui.Box(c.Key("stage")).Fill()
-	root.HandleInput(func(ev ui.InputEvent) bool {
-		switch ev.Kind {
-		case ui.InputPointerMove, ui.InputScroll:
-			a.lastTouch = ev.Pointer == ui.PointerTouch
-			if !a.lastTouch {
-				wake := !a.chromeShown
-				a.poke(ev.Time)
-				return wake
-			}
-		case ui.InputPointerDown:
-			a.lastTouch = ev.Pointer == ui.PointerTouch
-			if !a.lastTouch {
-				a.poke(ev.Time)
-			}
-		}
-		return false
-	})
+	root.HandleInput(a.wakeChrome)
 	if dropped := root.DroppedFiles(); len(dropped) > 0 {
 		a.openPaths(dropped, false)
 		snap = a.p.Snapshot()
@@ -219,6 +199,21 @@ func (a *demoApp) shortcuts(c *ui.Context, s player.Snapshot, has bool, now time
 	}
 }
 
+func (a *demoApp) wakeChrome(ev ui.InputEvent) bool {
+	if ev.Pointer == ui.PointerTouch {
+		return false
+	}
+	switch ev.Kind {
+	case ui.InputPointerMove, ui.InputScroll:
+		wake := !a.chromeShown
+		a.poke(ev.Time)
+		return wake
+	case ui.InputPointerDown:
+		a.poke(ev.Time)
+	}
+	return false
+}
+
 // hitLayer takes pointer input on the picture. A click plays or pauses at
 // once; a double click undoes that toggle and toggles full screen (like
 // YouTube). Clicking while a menu is open only dismisses the menu. With
@@ -235,18 +230,9 @@ func (a *demoApp) hitLayer(c *ui.Context, has, chrome bool, l layout) {
 	hit.HandleInput(func(ev ui.InputEvent) bool {
 		switch ev.Kind {
 		case ui.InputPointerMove, ui.InputScroll:
-			a.lastTouch = ev.Pointer == ui.PointerTouch
-			if !a.lastTouch {
-				wake := !a.chromeShown
-				a.poke(ev.Time)
-				return wake
-			}
-			return false
+			return a.wakeChrome(ev)
 		case ui.InputPointerDown:
-			a.lastTouch = ev.Pointer == ui.PointerTouch
-			if !a.lastTouch {
-				a.poke(ev.Time)
-			}
+			a.wakeChrome(ev)
 			if ev.Button != 0 || a.anyMenuOpen() {
 				a.hitClickDone, a.clickUndo = false, nil
 				return false
