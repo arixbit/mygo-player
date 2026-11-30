@@ -73,6 +73,12 @@ build_common_libraries() {
   install_static_meson fribidi -Ddocs=false -Dtests=false -Dbin=false
 
   fetch_tar "https://download.savannah.gnu.org/releases/freetype/freetype-${FREETYPE_VER}.tar.xz" "$SRC_DIR/freetype"
+  # FreeType 2.13.3 omits get_option('bzip2') on its first dependency('bzip2')
+  # lookup, allowing Meson's CMake fallback to link host libbz2.dll.a on Windows.
+  sed "s/dependency('bzip2', required: false)/dependency('bzip2', required: get_option('bzip2'))/" \
+    "$SRC_DIR/freetype/meson.build" > "$SRC_DIR/freetype/meson.build.tmp"
+  mv "$SRC_DIR/freetype/meson.build.tmp" "$SRC_DIR/freetype/meson.build"
+  grep -Fq "dependency('bzip2', required: get_option('bzip2'))" "$SRC_DIR/freetype/meson.build"
   install_static_meson freetype \
     -Dharfbuzz=disabled -Dpng=disabled -Dbrotli=disabled -Dbzip2=disabled -Dzlib="$freetype_zlib" -Dtests=disabled
 
