@@ -27,36 +27,37 @@ const (
 	kCGLPFAOpenGLProfile         int32 = 99
 	kCGLOGLPVersion32Core        int32 = 0x3200
 
-	glRGBA                 uint32 = 0x1908
-	glRGBA8                uint32 = 0x8058
-	glBGRA                 uint32 = 0x80E1
-	glUnsignedInt8888Rev   uint32 = 0x8367
-	glRenderer             uint32 = 0x1F01
-	glLinear               int32  = 0x2601
-	glClampToEdge          int32  = 0x812F
-	glTextureMagFilter     uint32 = 0x2800
-	glTextureMinFilter     uint32 = 0x2801
-	glTextureWrapS         uint32 = 0x2802
-	glTextureWrapT         uint32 = 0x2803
-	glTextureRectangle     uint32 = 0x84F5
-	glFramebuffer          uint32 = 0x8D40
-	glColorAttachment0     uint32 = 0x8CE0
-	glFramebufferComplete  uint32 = 0x8CD5
+	glRGBA                    uint32 = 0x1908
+	glRGBA8                   uint32 = 0x8058
+	glBGRA                    uint32 = 0x80E1
+	glUnsignedInt8888Rev      uint32 = 0x8367
+	glRenderer                uint32 = 0x1F01
+	glLinear                  int32  = 0x2601
+	glClampToEdge             int32  = 0x812F
+	glTextureMagFilter        uint32 = 0x2800
+	glTextureMinFilter        uint32 = 0x2801
+	glTextureWrapS            uint32 = 0x2802
+	glTextureWrapT            uint32 = 0x2803
+	glTextureRectangle        uint32 = 0x84F5
+	glFramebuffer             uint32 = 0x8D40
+	glColorAttachment0        uint32 = 0x8CE0
+	glFramebufferComplete     uint32 = 0x8CD5
 	glSyncGPUCommandsComplete uint32 = 0x9117
 	glSyncFlushCommandsBit    uint32 = 0x00000001
-	glWaitFailed              uint32 = 0x911D
-	kCFNumberSInt32Type    int64  = 3
-	kCVPixelFormatTypeBGRA int32  = 0x42475241 // 'BGRA'
+	glAlreadySignaled         uint32 = 0x911A
+	glConditionSatisfied      uint32 = 0x911C
+	kCFNumberSInt32Type       int64  = 3
+	kCVPixelFormatTypeBGRA    int32  = 0x42475241 // 'BGRA'
 
 	// native.Texture retains pending + shown + 3 in-flight surfaces (= 5 max),
 	// so 6 slots guarantees a free IOSurfaceIsInUse == 0 slot in steady state.
 	surfacePoolCap = 6
 	// During rapid live window resizing, keep transient allocations small so
 	// intermediate pixel sizes do not churn 6 IOSurfaces/FBOs per drag frame.
-	transientPoolCap    = 3
-	resizeBurstWindow   = 150 * time.Millisecond
-	maxRetiredSlots     = 6
-	fenceWaitTimeoutNS  = uint64(2 * time.Second)
+	transientPoolCap   = 3
+	resizeBurstWindow  = 150 * time.Millisecond
+	maxRetiredSlots    = 6
+	fenceWaitTimeoutNS = uint64(2 * time.Second)
 )
 
 func defaultHWDec() HWDecMode { return HWDecAutoSafe }
@@ -306,7 +307,8 @@ func (r *darwinRenderer) run(ready chan<- error) {
 		return
 	}
 
-	if !accelerated || isSoftwareGLRenderer() {
+	softwareGL := !accelerated || isSoftwareGLRenderer()
+	if softwareGL {
 		// Apple Software OpenGL Renderer (used on headless macOS VMs without a
 		// hardware GPU) miscompiles mpv's multi-pass LUT scaler shaders in its
 		// LLVM GLSL JIT, producing white/black frames. Single-pass dumb mode
@@ -375,10 +377,11 @@ func (r *darwinRenderer) run(ready chan<- error) {
 			return false
 		}
 
-		// Synchronize just this frame's GL commands via a GLsync fence (falling
-		// back to glFinish if unavailable) so IOSurface backing memory is
-		// complete before Metal or CPU (IOSurfaceLock) reads it.
-		syncRenderedFrame()
+		// Synchronize just this frame's GL commands via a GLsync fence on
+		// hardware GPUs (or glFinish on Apple Software OpenGL Renderer / as
+		// fallback) so IOSurface backing memory is complete before Metal or
+		// CPU (IOSurfaceLock) reads it.
+		syncRenderedFrame(softwareGL)
 
 		// Present takes ownership of one CF reference to the IOSurfaceRef.
 		darwinGL.cfRetain(slot.surface)
@@ -387,12 +390,18 @@ func (r *darwinRenderer) run(ready chan<- error) {
 	}, nil)
 }
 
-func syncRenderedFrame() {
-	if darwinGL.glFenceSync != nil && darwinGL.glClientWaitSync != nil && darwinGL.glDeleteSync != nil {
+func syncRenderedFrame(softwareGL bool) {
+	// Apple Software OpenGL Renderer reports glClientWaitSync as
+	// GL_ALREADY_SIGNALED without committing its deferred rasterizer buffer
+	// into the IOSurface backing store, so software contexts must glFinish.
+	if !softwareGL && darwinGL.glFenceSync != nil && darwinGL.glClientWaitSync != nil && darwinGL.glDeleteSync != nil {
 		if fence := darwinGL.glFenceSync(glSyncGPUCommandsComplete, 0); fence != 0 {
+			// Explicitly flush so CGL always publishes FBO writes to the
+			// IOSurface even when glClientWaitSync returns GL_ALREADY_SIGNALED.
+			darwinGL.glFlush()
 			status := darwinGL.glClientWaitSync(fence, glSyncFlushCommandsBit, fenceWaitTimeoutNS)
 			darwinGL.glDeleteSync(fence)
-			if status != glWaitFailed {
+			if status == glAlreadySignaled || status == glConditionSatisfied {
 				return
 			}
 		}

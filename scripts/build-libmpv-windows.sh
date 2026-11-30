@@ -105,12 +105,16 @@ echo "    Work dir (POSIX): $WORK_DIR_POSIX"
 echo "    Work dir (Win):   $WORK_DIR_WIN"
 echo "    Output:           $OUT_DLL_POSIX"
 
-# Normalize any POSIX MSYS2 prefixes in autotools-generated .pc files into
+# Normalize any POSIX MSYS2 prefixes in autotools/CMake-generated .pc files into
 # forward-slash Windows paths so native Win32 pkgconf/meson/gcc resolve them.
+# First collapse MESON_PREFIX back to PREFIX so repeated calls stay idempotent
+# even when PREFIX is a suffix of MESON_PREFIX (e.g. /tmp/... inside D:/msys64/tmp/...).
 normalize_pc_files() {
+  local p_re="${PREFIX//./\\.}"
+  local m_re="${MESON_PREFIX//./\\.}"
   for pc in "$PREFIX"/lib/pkgconfig/*.pc; do
     [[ -f "$pc" ]] || continue
-    sed -i "s|${PREFIX}|${MESON_PREFIX}|g" "$pc"
+    sed -i -e "s|${m_re}|${PREFIX}|g" -e "s|${p_re}|${MESON_PREFIX}|g" "$pc"
   done
 }
 
@@ -190,6 +194,15 @@ if [[ "$ARCH" == "aarch64" ]]; then
   # mpv already restricts DLL exports via its generated .def file.
   MPV_LINK_ARGS="['-L${MESON_PREFIX}/lib','-static-libgcc',${STATIC_RUNTIME_ARGS}]"
 else
+  # Wrap C++/winpthread runtime tokens from .pc files (uchardet, zimg, etc.) in
+  # -Wl,-Bstatic so meson's trailing Libs.private flags never pull MSYS2 runtime DLLs.
+  for pc in "$PREFIX"/lib/pkgconfig/*.pc; do
+    [[ -f "$pc" ]] || continue
+    sed -i -E \
+      -e 's/(^|[[:space:]])-lstdc\+\+([[:space:]]|$)/\1-Wl,-Bstatic,-lstdc++,-lwinpthread,-Bdynamic\2/g' \
+      -e 's/(^|[[:space:]])-lwinpthread([[:space:]]|$)/\1-Wl,-Bstatic,-lwinpthread,-Bdynamic\2/g' \
+      "$pc"
+  done
   MPV_LINK_ARGS="['-L${MESON_PREFIX}/lib','-static','-static-libgcc','-static-libstdc++','-Wl,-Bstatic','-lstdc++','-lwinpthread','-Wl,-Bdynamic','-Wl,--exclude-libs,ALL']"
 fi
 

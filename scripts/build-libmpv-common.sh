@@ -141,9 +141,18 @@ build_common_libraries() {
   elif [[ "$LIBMPV_PLATFORM" == windows ]]; then
     normalize_pc_files
   fi
+  pkg-config --static --cflags --libs uchardet
 
   # zimg (WTFPL) — high-quality SIMD scaling, colorspace conversion, and HDR/OSD blending.
   fetch_tar "https://github.com/sekrit-twc/zimg/archive/refs/tags/release-${ZIMG_VER}.tar.gz" "$SRC_DIR/zimg"
+  # zimg 3.0.6 omits <exception> in zimg.cpp, which breaks recent libc++ (e.g.
+  # MSYS2 CLANGARM64) where <memory>/<stdexcept> no longer transitively declare
+  # std::exception_ptr / std::current_exception (fixed upstream in commit 67e06032).
+  if ! grep -q '#include <exception>' "$SRC_DIR/zimg/src/zimg/api/zimg.cpp"; then
+    awk 'NR==1 { print "#include <exception>" } { print }' \
+      "$SRC_DIR/zimg/src/zimg/api/zimg.cpp" > "$SRC_DIR/zimg/src/zimg/api/zimg.cpp.tmp"
+    mv "$SRC_DIR/zimg/src/zimg/api/zimg.cpp.tmp" "$SRC_DIR/zimg/src/zimg/api/zimg.cpp"
+  fi
   (
     cd "$SRC_DIR/zimg"
     ./autogen.sh
@@ -158,6 +167,7 @@ build_common_libraries() {
   fi
   install_static_autotools zimg "${zimg_extra[@]}" \
     --disable-testapp --disable-example --disable-unit-test STL_LIBS="$zimg_stl"
+  pkg-config --static --cflags --libs zimg
 
   # libplacebo requires its fast_float, glad, jinja, and markupsafe submodules.
   if [[ ! -d "$SRC_DIR/libplacebo" ]]; then
