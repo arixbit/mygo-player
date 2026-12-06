@@ -52,6 +52,13 @@ jobs:
           GOOS=js GOARCH=wasm go vet ./...
           GOOS=js GOARCH=wasm go build ./...
 
+      - name: Verify WASM unsupported runtime behavior
+        env:
+          CGO_ENABLED: "0"
+          GOOS: js
+          GOARCH: wasm
+        run: go test -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run '^TestWASMReportsUnsupported$' .
+
   test-linux:
     runs-on: ubuntu-latest
     steps:

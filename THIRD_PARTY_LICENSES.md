@@ -17,6 +17,10 @@ under the **GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)*
 
 ### Dynamic Relinking (LGPL 2.1 Section 6)
 
+When distributing an app that bundles libmpv, keep it as a separate,
+replaceable shared library. Include the LGPL 2.1 notice, license text, and
+source reference in your distribution.
+
 Because `libmpv` is loaded dynamically at runtime via `mygo/ffi`, end users and
 downstream applications can replace the `libmpv` shared library at any time
 without recompiling the Go application:
@@ -33,8 +37,7 @@ without recompiling the Go application:
 
 When `scripts/build-libmpv-macos.sh`, `scripts/build-libmpv-windows.sh`, or
 `scripts/build-libmpv-linux.sh` builds a self-contained `libmpv.dylib`,
-`mpv-2.dll`, or `libmpv.so`, it statically links only LGPL-2.1+, MIT, BSD, ISC,
-FTL, or Zlib-compatible libraries:
+`mpv-2.dll`, or `libmpv.so`, the statically linked libraries include:
 
 - **mpv** — LGPL-2.1-or-later (when built with `-Dgpl=false`)
 - **FFmpeg** (`libavcodec`, `libavformat`, `libavutil`, `libavfilter`, `libswscale`, `libswresample`) — LGPL-2.1-or-later (built without `--enable-gpl`, `--enable-version3`, or `--enable-nonfree`)
@@ -51,7 +54,5 @@ FTL, or Zlib-compatible libraries:
 - **libiconv** (static builds where needed) — LGPL-2.1-or-later
 - **zlib** (static builds where needed) — Zlib
 
-Full corresponding source code versions and exact configure flags used to build
-each published `libmpv` release artifact are recorded in
-`scripts/build-libmpv-common.sh` and the platform build scripts listed above,
-and attached to each GitHub Release.
+See the [shared build script](scripts/build-libmpv-common.sh) and the platform
+scripts above for the dependency source URLs, versions, and configure flags.

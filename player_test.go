@@ -1,15 +1,20 @@
 package player
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,16 +24,55 @@ import (
 )
 
 func TestManifestValid(t *testing.T) {
-	lib := ffi.New("mpv", pluginManifest)
-	if lib.Name() != "mpv" {
-		t.Fatalf("lib.Name() = %q, want mpv", lib.Name())
+	// A path override exercises MyGo's parser without resolving or downloading a binary.
+	override := filepath.Join(t.TempDir(), "mpv")
+	t.Setenv(ffi.EnvVar("mpv"), override)
+	if got, err := ffi.New("mpv", pluginManifest).Path(); err != nil || got != override {
+		t.Fatalf("MyGo FFI path = %q, %v; want %q", got, err, override)
 	}
-	// Ensure manifest parsed cleanly without reporting a manifest syntax error.
-	if _, err := lib.Path(); err != nil {
-		// In environments without a local/published binary, Path may report
-		// missing build, which is expected; it must not report invalid manifest.
-		if got := err.Error(); len(got) > 0 && (contains(got, "invalid") || contains(got, "names no library")) {
-			t.Fatalf("embedded mygo-plugin.json failed validation: %v", err)
+
+	var manifest struct {
+		Libraries []struct {
+			Name    string
+			Release string
+			Files   map[string]struct {
+				Name   string
+				URL    string
+				SHA256 string
+			}
+		}
+	}
+	if err := json.Unmarshal(pluginManifest, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Libraries) != 1 || manifest.Libraries[0].Name != "mpv" {
+		t.Fatal("expected one mpv library in the published manifest")
+	}
+	lib := manifest.Libraries[0]
+	release, err := url.Parse(lib.Release)
+	if err != nil || release.Scheme != "https" || release.Host == "" || release.RawQuery != "" || release.Fragment != "" {
+		t.Fatalf("invalid HTTPS release URL %q", lib.Release)
+	}
+	for goos, name := range map[string]string{
+		"darwin": "libmpv.dylib", "linux": "libmpv.so", "windows": "mpv-2.dll",
+	} {
+		for _, arch := range []string{"amd64", "arm64"} {
+			target := goos + "-" + arch
+			t.Run(target, func(t *testing.T) {
+				file, ok := lib.Files[target]
+				if !ok || file.Name != name {
+					t.Fatalf("in-app filename = %q, want %q", file.Name, name)
+				}
+				// MyGo validates the hex encoding. Check the length before slicing.
+				if len(file.SHA256) != 2*sha256.Size {
+					t.Fatalf("invalid SHA-256 length %d", len(file.SHA256))
+				}
+				ext := path.Ext(name)
+				asset := strings.TrimSuffix(name, ext) + "-" + target + "-" + file.SHA256[:12] + ext
+				if want := strings.TrimSuffix(lib.Release, "/") + "/" + asset; file.URL != want {
+					t.Fatalf("release asset URL = %q, want %q", file.URL, want)
+				}
+			})
 		}
 	}
 }

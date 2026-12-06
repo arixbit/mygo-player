@@ -210,8 +210,8 @@ func TestVideoRotateCoalescedPropertyChanges(t *testing.T) {
 
 func TestTuningPanscanFillsSquareView(t *testing.T) {
 	ffmpeg := requireLibMPVAndFFmpeg(t)
-	// 2:1 solid red video inside a 120x120 View: letterboxed by default
-	// (black top/bottom), fully red once SetPanscan(1.0) crops to fill.
+	// Fit(ui.Cover) preserves libmpv's letterboxing of a 2:1 clip in a
+	// square View. SetPanscan(1.0) crops the picture to fill the square.
 	clip := genClip(t, ffmpeg, "red-2x1.mkv", clipSpec{dur: 5, w: 240, h: 120, color: "red"})
 	p := newTestPlayer(t, Options{})
 	if err := p.Open(clip, OpenOptions{Paused: true}); err != nil {
@@ -222,7 +222,7 @@ func TestTuningPanscanFillsSquareView(t *testing.T) {
 		return p.FramesRendered() > 0 && w > 0 && h > 0
 	})
 	tt := ui.NewTester(func(c *ui.Context) {
-		View(c, p).Fill()
+		View(c, p).Fill().Fit(ui.Cover)
 	}, 120, 120)
 	isRed := func(x, y int) bool {
 		c := tt.Image().RGBAAt(x, y)

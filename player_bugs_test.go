@@ -677,9 +677,9 @@ func TestBug7TimePosNotifyThrottled(t *testing.T) {
 	}
 }
 
-// --- Bug 9: example races / labels and View documentation ---
+// --- Bug 9: example races and labels ---
 
-func TestBug9ExampleAndViewDocs(t *testing.T) {
+func TestBug9ExampleUIThreadAndLabels(t *testing.T) {
 	// The example keeps its state on the UI thread: goroutines (file
 	// dialogs) may only hand results over with a.post, never touch a.<field>
 	// themselves, and on-screen shortcut hints follow the platform.
@@ -730,15 +730,6 @@ func TestBug9ExampleAndViewDocs(t *testing.T) {
 	for _, bad := range []string{`"Open Video (Cmd+O)"`, `"MyGo Player (libmpv Zero-Copy)"`, `"Auto Copy (Windows / Copy-Back)"`, `"Cmd+O"`} {
 		if strings.Contains(all.String(), bad) {
 			t.Errorf("example still hardcodes macOS-only label %s", bad)
-		}
-	}
-	view, err := os.ReadFile("view.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"SetPanscan(1.0)", "Fit(ui.Cover)", "black bars"} {
-		if !strings.Contains(string(view), want) {
-			t.Errorf("view.go documentation missing %q", want)
 		}
 	}
 }

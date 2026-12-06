@@ -106,3 +106,55 @@ func TestRunUpdatesManifestAndCopiesAssets(t *testing.T) {
 		}
 	}
 }
+
+func TestRunAcceptsMixedCaseManifestKeys(t *testing.T) {
+	tmp := t.TempDir()
+	manifestPath := filepath.Join(tmp, "mygo-plugin.json")
+	input := filepath.Join(tmp, "linux-amd64.so")
+	if err := os.WriteFile(input, []byte("new library"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MYGO_NATIVE_MPV", input)
+	const release = "https://example.invalid/releases/download/native-mpv"
+	original := `{"Libraries":[{
+		"Name":"mpv", "Release":"` + release + `", "Files":{
+			"darwin-arm64":{"Name":"libmpv.dylib","SHA256":"` + strings.Repeat("a", 64) + `"},
+			"linux-amd64":{"Name":"libmpv.so","SHA256":"` + strings.Repeat("b", 64) + `"}
+		}
+	}]}`
+	if err := os.WriteFile(manifestPath, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(manifestPath, "mpv", "", filepath.Join(tmp, "release"), map[string]string{
+		"linux-amd64": input,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updated manifest
+	if err := json.Unmarshal(raw, &updated); err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.Libraries) != 1 || updated.Libraries[0].Release != release {
+		t.Fatalf("update lost the original library or release: %s", raw)
+	}
+	files := updated.Libraries[0].Files
+	if unchanged := files["darwin-arm64"]; unchanged.Name != "libmpv.dylib" || unchanged.SHA256 != strings.Repeat("a", 64) {
+		t.Fatalf("update lost the untouched target: %+v", unchanged)
+	}
+	sum, err := sha256File(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := file{
+		Name:   "libmpv.so",
+		URL:    release + "/libmpv-linux-amd64-" + sum[:12] + ".so",
+		SHA256: sum,
+	}
+	if files["linux-amd64"] != want {
+		t.Fatalf("updated target = %+v, want %+v", files["linux-amd64"], want)
+	}
+}
