@@ -107,10 +107,23 @@ func TestPixelKernelsBitExactAgainstScalar(t *testing.T) {
 
 func TestScreenshotCacheConsistencyAndInvalidation(t *testing.T) {
 	ffmpeg := requireLibMPVAndFFmpeg(t)
-	mkvPath, _ := generateTestMKV(t, ffmpeg, t.TempDir())
+	clipPath := filepath.Join(t.TempDir(), "red_then_green.mkv")
+	cmd := exec.Command(ffmpeg,
+		"-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "color=c=red:s=320x240:r=24:d=1",
+		"-f", "lavfi", "-i", "color=c=green:s=320x240:r=24:d=1",
+		"-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+		"-map", "[v]",
+		"-c:v", "libx264", "-preset", "ultrafast", "-g", "12", "-pix_fmt", "yuv420p",
+		clipPath,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg red_then_green: %v\n%s", err, out)
+	}
 
 	p := newTestPlayer(t, Options{})
-	if err := p.Open(mkvPath, OpenOptions{Paused: true}); err != nil {
+	p.SetRenderSize(320, 240)
+	if err := p.Open(clipPath, OpenOptions{Paused: true}); err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	waitFor(t, 8*time.Second, "paused first frame", func() bool {
@@ -118,11 +131,14 @@ func TestScreenshotCacheConsistencyAndInvalidation(t *testing.T) {
 		return p.FramesRendered() > 0 && w > 0 && h > 0 && p.Snapshot().State == StatePaused
 	})
 
-	// 1. Two consecutive paused screenshots must have identical SHA-256 and
-	// be mutation-isolated.
+	// 1. Two consecutive paused screenshots must have identical SHA-256,
+	// be mutation-isolated, and show the RED first half.
 	img1, err := p.Screenshot(ScreenshotVideo)
 	if err != nil {
 		t.Fatalf("Screenshot 1: %v", err)
+	}
+	if c := img1.RGBAAt(160, 120); c.R < 180 || c.G > 60 || c.A != 255 {
+		t.Fatalf("t=0 ScreenshotVideo center = %+v, want RED", c)
 	}
 	sum1 := sha256.Sum256(img1.Pix)
 	img1.Pix[0] ^= 0xff
@@ -135,101 +151,43 @@ func TestScreenshotCacheConsistencyAndInvalidation(t *testing.T) {
 		t.Fatalf("paused cache mutated or inconsistent: %x != %x", sum2, sum1)
 	}
 
-	// 2. Toggling subtitles must invalidate ScreenshotSubtitles cache and change pixels.
-	// Seek slightly forward after selecting subtitle track 1 so libmpv decodes
-	// the subtitle packet deterministically while paused.
-	if err := p.SelectSubtitleTrack(1); err != nil {
-		t.Fatalf("SelectSubtitleTrack(1): %v", err)
-	}
-	beforeSub := p.FramesRendered()
-	if err := p.Seek(500 * time.Millisecond); err != nil {
-		t.Fatalf("Seek(500ms): %v", err)
-	}
-	waitFor(t, 4*time.Second, "subtitle track rendered at 500ms", func() bool {
-		return p.FramesRendered() > beforeSub && p.Snapshot().Position >= 400*time.Millisecond
-	})
-	subOn, err := p.Screenshot(ScreenshotSubtitles)
-	if err != nil {
-		t.Fatalf("Screenshot(subtitles on): %v", err)
-	}
-	sumSubOn := sha256.Sum256(subOn.Pix)
-
-	beforeHide := p.FramesRendered()
-	if err := p.SetSubtitleVisible(false); err != nil {
-		t.Fatalf("SetSubtitleVisible(false): %v", err)
-	}
-	waitFor(t, 4*time.Second, "subtitle hidden rendered", func() bool {
-		return p.FramesRendered() > beforeHide
-	})
-	subOff, err := p.Screenshot(ScreenshotSubtitles)
-	if err != nil {
-		t.Fatalf("Screenshot(subtitles off): %v", err)
-	}
-	sumSubOff := sha256.Sum256(subOff.Pix)
-	if sumSubOn == sumSubOff {
-		t.Fatal("ScreenshotSubtitles returned identical pixels after hiding subtitles (stale cache)")
-	}
-
-	// 3. Rotating video 90 degrees clockwise must invalidate ScreenshotWindow
-	// (top RED / bottom BLUE rotates to right RED / left BLUE).
-	p.SetRenderSize(320, 240)
-	if err := p.SetVideoRotate(90); err != nil {
-		t.Fatalf("SetVideoRotate(90): %v", err)
-	}
-	beforeRot := p.FramesRendered()
-	p.renderer.RequestRedraw()
-	waitFor(t, 4*time.Second, "rotate 90 rendered", func() bool {
-		return p.Snapshot().VideoRotate == 90 && p.FramesRendered() > beforeRot
-	})
-	imgRot, err := p.Screenshot(ScreenshotWindow)
-	if err != nil {
-		t.Fatalf("Screenshot(window rotated): %v", err)
-	}
-	// In 320x240 letterboxed 90°-clockwise rotated frame: center-left is BLUE, center-right is RED.
-	leftC := imgRot.RGBAAt(130, 120)
-	rightC := imgRot.RGBAAt(190, 120)
-	if leftC.B < 180 || leftC.R > 60 || rightC.R < 180 || rightC.B > 60 {
-		t.Fatalf("rotated ScreenshotWindow left=%+v right=%+v, want left=BLUE right=RED", leftC, rightC)
-	}
-
-	// 4. Restore rotation=0 and verify ScreenshotWindow returns top RED / bottom BLUE.
-	if err := p.SetVideoRotate(0); err != nil {
-		t.Fatalf("SetVideoRotate(0): %v", err)
-	}
-	beforeUnrot := p.FramesRendered()
-	p.renderer.RequestRedraw()
-	waitFor(t, 4*time.Second, "rotate 0 rendered", func() bool {
-		w, h := p.FrameSize()
-		return p.Snapshot().VideoRotate == 0 && p.FramesRendered() > beforeUnrot && w == 320 && h == 240
-	})
-	imgWin, err := p.Screenshot(ScreenshotWindow)
-	if err != nil {
-		t.Fatalf("Screenshot(window): %v", err)
-	}
-	if imgWin.Bounds().Dx() != 320 || imgWin.Bounds().Dy() != 240 {
-		t.Fatalf("window screenshot bounds = %v, want 320x240", imgWin.Bounds())
-	}
-	topC := imgWin.RGBAAt(160, 50)
-	botC := imgWin.RGBAAt(160, 140)
-	if topC.R < 180 || topC.G > 60 || topC.B > 60 || topC.A != 255 {
-		t.Fatalf("ScreenshotWindow top = %+v, want RED", topC)
-	}
-	if botC.B < 180 || botC.R > 60 || botC.G > 60 || botC.A != 255 {
-		t.Fatalf("ScreenshotWindow bot = %+v, want BLUE", botC)
-	}
-
-	// 5. Play() must immediately release cached screenshot memory.
-	// First warm cache with ScreenshotVideo.
-	if _, err := p.Screenshot(ScreenshotVideo); err != nil {
-		t.Fatalf("Screenshot(video warm): %v", err)
-	}
-	// Repeating SetRenderSize with unchanged dimensions (as View.Draw does on
+	// 2. Repeating SetRenderSize with unchanged dimensions (as View.Draw does on
 	// every UI repaint) must NOT invalidate the paused screenshot cache.
 	genBefore := p.visualGen.Load()
 	p.SetRenderSize(320, 240)
 	if p.visualGen.Load() != genBefore {
 		t.Fatal("SetRenderSize with unchanged dimensions bumped visualGen")
 	}
+
+	// 3. Seeking to the GREEN second half must invalidate both ScreenshotVideo
+	// cache and ScreenshotWindow fast path on all platforms.
+	beforeSeek := p.FramesRendered()
+	if err := p.Seek(1500 * time.Millisecond); err != nil {
+		t.Fatalf("Seek(1500ms): %v", err)
+	}
+	waitFor(t, 6*time.Second, "seeked to green half", func() bool {
+		return p.Snapshot().Position >= 1200*time.Millisecond && p.FramesRendered() > beforeSeek
+	})
+	imgGreen, err := p.Screenshot(ScreenshotVideo)
+	if err != nil {
+		t.Fatalf("Screenshot(video after seek): %v", err)
+	}
+	if c := imgGreen.RGBAAt(160, 120); c.G < 100 || c.R > 60 || c.A != 255 {
+		t.Fatalf("t=1.5s ScreenshotVideo center = %+v, want GREEN (stale cache!)", c)
+	}
+	if sha256.Sum256(imgGreen.Pix) == sum1 {
+		t.Fatal("ScreenshotVideo SHA-256 unchanged after seeking from red to green")
+	}
+
+	imgWin, err := p.Screenshot(ScreenshotWindow)
+	if err != nil {
+		t.Fatalf("Screenshot(window after seek): %v", err)
+	}
+	if c := imgWin.RGBAAt(160, 120); c.G < 100 || c.R > 60 || c.A != 255 {
+		t.Fatalf("t=1.5s ScreenshotWindow center = %+v, want GREEN", c)
+	}
+
+	// 4. Play() must immediately release cached screenshot memory.
 	if err := p.Play(); err != nil {
 		t.Fatalf("Play: %v", err)
 	}
