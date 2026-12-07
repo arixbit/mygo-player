@@ -42,6 +42,17 @@ type maxSWDimSetter interface {
 	SetMaxSWRenderDim(maxDim int)
 }
 
+type surfaceInvalidator interface {
+	MarkSurfaceDirty()
+}
+
+func (p *Player) markVisualDirty() {
+	p.visualGen.Add(1)
+	if inv, ok := p.renderer.(surfaceInvalidator); ok {
+		inv.MarkSurfaceDirty()
+	}
+}
+
 // Property observation userdata tokens.
 const (
 	propPause uint64 = iota + 1
@@ -149,7 +160,12 @@ type Player struct {
 	cmdMu      sync.Mutex // serializes open/close/option mutation with mpv
 	closing    atomic.Bool
 	closed     atomic.Bool
-	lastTarget string // guarded by cmdMu; reloaded by Play after keep-open=no EOF
+	lastTarget string          // guarded by cmdMu; reloaded by Play after keep-open=no EOF
+	ssCache    screenshotCache // guarded by cmdMu; cleared on visual mutation/play/close
+	statsMeta  statsMetaCache  // guarded by cmdMu; invalidated by statsMetaGen
+
+	visualGen    atomic.Uint64 // bumped on any visual/playback/property mutation
+	statsMetaGen atomic.Uint64 // bumped on any file/track/hwdec/reconfig mutation
 
 	eventDone chan struct{}
 	// releaseReady is closed by Close once the renderer is released, so the
@@ -166,6 +182,8 @@ type Player struct {
 
 	mu             sync.RWMutex
 	snap           Snapshot
+	snapPtr        atomic.Pointer[Snapshot] // lock-free RCU copy of snap
+	posNano        atomic.Int64             // atomic mirror of snap.Position (0-alloc time-pos updates)
 	fileLoaded     bool
 	eofNotified    bool // OnEndFile already delivered for the current file's EOF
 	colorMatrixStr string
@@ -351,6 +369,7 @@ func New(opts ...Options) (*Player, error) {
 	}
 
 	p.power = newPowerGuard(defaultPowerHooks, preventSleep, pauseOnLock, p.pauseIfPlaying)
+	p.publishSnapLocked()
 
 	ok = true
 	go p.eventLoop()
@@ -401,7 +420,11 @@ func (p *Player) SetRenderSize(width, height int) {
 	if p == nil || p.closed.Load() || p.renderer == nil {
 		return
 	}
+	prevW, prevH := p.renderer.FrameSize()
 	p.renderer.SetViewportSize(width, height)
+	if width != prevW || height != prevH {
+		p.visualGen.Add(1)
+	}
 }
 
 // SetMaxSWRenderDim updates the longest-side pixel cap used by software
@@ -425,11 +448,43 @@ func (p *Player) FramesRendered() uint64 {
 	return p.renderer.FramesRendered()
 }
 
+// publishSnapLocked publishes an immutable snapshot pointer for lock-free reads.
+// Caller must hold p.mu (or be in New before exposing p).
+func (p *Player) publishSnapLocked() {
+	cp := p.snap
+	p.posNano.Store(int64(cp.Position))
+	p.snapPtr.Store(&cp)
+}
+
+// loadSnap returns the latest immutable Snapshot without taking p.mu on the
+// steady-state path. Callers must NOT mutate the returned slices.
+func (p *Player) loadSnap() Snapshot {
+	if ptr := p.snapPtr.Load(); ptr != nil {
+		s := *ptr
+		s.Position = time.Duration(p.posNano.Load())
+		return s
+	}
+	return p.initSnap()
+}
+
+func (p *Player) initSnap() Snapshot {
+	p.mu.Lock()
+	if ptr := p.snapPtr.Load(); ptr != nil {
+		s := *ptr
+		s.Position = time.Duration(p.posNano.Load())
+		p.mu.Unlock()
+		return s
+	}
+	p.publishSnapLocked()
+	s := p.snap
+	p.mu.Unlock()
+	return s
+}
+
 // Snapshot returns a consistent copy of the player's current playback state,
 // tracks, chapters, and buffered cache ranges.
 func (p *Player) Snapshot() Snapshot {
-	p.mu.RLock()
-	s := p.snap
+	s := p.loadSnap()
 	if len(s.Tracks) > 0 {
 		s.Tracks = slices.Clone(s.Tracks)
 	}
@@ -439,7 +494,6 @@ func (p *Player) Snapshot() Snapshot {
 	if len(s.CachedRanges) > 0 {
 		s.CachedRanges = slices.Clone(s.CachedRanges)
 	}
-	p.mu.RUnlock()
 	return s
 }
 
@@ -514,11 +568,17 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 		_ = p.client.SetPropertyStringList("sub-files", nil)
 	}
 
+	p.markVisualDirty()
+	p.statsMetaGen.Add(1)
+	p.ssCache = screenshotCache{}
+	p.statsMeta = statsMetaCache{}
+
 	p.mu.Lock()
 	p.fileLoaded = false
 	p.resetMediaLocked()
 	p.snap.State = StateLoading
 	p.snap.Paused = opt.Paused
+	p.publishSnapLocked()
 	p.mu.Unlock()
 	p.posForce.Store(true)
 	p.lastTarget = target
@@ -527,6 +587,7 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 		p.mu.Lock()
 		p.snap.State = StateError
 		p.snap.Err = err
+		p.publishSnapLocked()
 		p.mu.Unlock()
 		return true, err
 	}
@@ -565,6 +626,8 @@ func (p *Player) Play() error {
 
 // playLocked is Play. Caller holds cmdMu.
 func (p *Player) playLocked() error {
+	p.markVisualDirty()
+	p.ssCache = screenshotCache{}
 	p.mu.RLock()
 	eof := p.snap.EOF
 	loaded := p.fileLoaded
@@ -586,6 +649,7 @@ func (p *Player) playLocked() error {
 		p.mu.Lock()
 		p.snap.EOF = false
 		p.recomputeStateLocked()
+		p.publishSnapLocked()
 		p.mu.Unlock()
 	}
 	return p.client.SetPropertyFlag("pause", false)
@@ -593,7 +657,11 @@ func (p *Player) playLocked() error {
 
 // Pause pauses playback.
 func (p *Player) Pause() error {
-	return p.withCommand(func() error { return p.client.SetPropertyFlag("pause", true) })
+	return p.withCommand(func() error {
+		p.markVisualDirty()
+		p.ssCache = screenshotCache{}
+		return p.client.SetPropertyFlag("pause", true)
+	})
 }
 
 // TogglePause switches between playing and paused states. When playback is
@@ -606,6 +674,8 @@ func (p *Player) TogglePause() error {
 	if p.closed.Load() {
 		return ErrClosed
 	}
+	p.markVisualDirty()
+	p.ssCache = screenshotCache{}
 	paused, err := p.client.GetPropertyFlag("pause")
 	if err != nil {
 		return err
@@ -624,6 +694,10 @@ func (p *Player) TogglePause() error {
 // track IDs, tracks and error).
 func (p *Player) Stop() error {
 	return p.commandAndNotify(func() error {
+		p.markVisualDirty()
+		p.statsMetaGen.Add(1)
+		p.ssCache = screenshotCache{}
+		p.statsMeta = statsMetaCache{}
 		if err := p.client.Command("stop"); err != nil {
 			return err
 		}
@@ -631,6 +705,7 @@ func (p *Player) Stop() error {
 		p.fileLoaded = false
 		p.resetMediaLocked()
 		p.snap.State = StateIdle
+		p.publishSnapLocked()
 		p.mu.Unlock()
 		return nil
 	})
@@ -656,7 +731,11 @@ func (p *Player) SeekRelative(delta time.Duration) error {
 
 // Chapters returns all chapters reported by libmpv for the current file.
 func (p *Player) Chapters() []Chapter {
-	return p.Snapshot().Chapters
+	chs := p.loadSnap().Chapters
+	if len(chs) == 0 {
+		return nil
+	}
+	return slices.Clone(chs)
 }
 
 // SeekChapter jumps to the zero-based chapter index in the current media.
@@ -665,6 +744,8 @@ func (p *Player) SeekChapter(index int) error {
 		return fmt.Errorf("player: chapter index %d must be >= 0", index)
 	}
 	return p.withCommand(func() error {
+		p.markVisualDirty()
+		p.ssCache = screenshotCache{}
 		p.posForce.Store(true)
 		return p.client.SetPropertyInt64("chapter", int64(index))
 	})
@@ -740,22 +821,26 @@ func (p *Player) SetLoop(loop bool) error {
 
 // Tracks returns all tracks reported by libmpv for the current file.
 func (p *Player) Tracks() []Track {
-	return p.Snapshot().Tracks
+	tr := p.loadSnap().Tracks
+	if len(tr) == 0 {
+		return nil
+	}
+	return slices.Clone(tr)
 }
 
 // AudioTracks returns all audio tracks in the current media.
 func (p *Player) AudioTracks() []Track {
-	return filterTracks(p.Snapshot().Tracks, TrackAudio)
+	return filterTracks(p.loadSnap().Tracks, TrackAudio)
 }
 
 // SubtitleTracks returns all embedded and external subtitle tracks in the current media.
 func (p *Player) SubtitleTracks() []Track {
-	return filterTracks(p.Snapshot().Tracks, TrackSub)
+	return filterTracks(p.loadSnap().Tracks, TrackSub)
 }
 
 // VideoTracks returns all video tracks in the current media.
 func (p *Player) VideoTracks() []Track {
-	return filterTracks(p.Snapshot().Tracks, TrackVideo)
+	return filterTracks(p.loadSnap().Tracks, TrackVideo)
 }
 
 // SelectAudioTrack switches to the audio track with the given mpv track ID.
@@ -788,6 +873,8 @@ func (p *Player) DisableSubtitleTrack() error {
 // SetSubtitleVisible toggles subtitle rendering without changing the selected track.
 func (p *Player) SetSubtitleVisible(visible bool) error {
 	return p.withCommand(func() error {
+		p.markVisualDirty()
+		p.ssCache = screenshotCache{}
 		if err := p.client.SetPropertyFlag("sub-visibility", visible); err != nil {
 			return err
 		}
@@ -819,6 +906,8 @@ func (p *Player) DisableSecondarySubtitleTrack() error {
 // changing the selected secondary track.
 func (p *Player) SetSecondarySubtitleVisible(visible bool) error {
 	return p.withCommand(func() error {
+		p.markVisualDirty()
+		p.ssCache = screenshotCache{}
 		if err := p.client.SetPropertyFlag("secondary-sub-visibility", visible); err != nil {
 			return err
 		}
@@ -873,6 +962,9 @@ func (p *Player) AddSubtitleFile(path string, flags ...SubtitleFlag) error {
 
 func (p *Player) changeTracks(change func() error, redraw bool) error {
 	return p.commandAndNotify(func() error {
+		p.markVisualDirty()
+		p.statsMetaGen.Add(1)
+		p.ssCache = screenshotCache{}
 		if err := change(); err != nil {
 			return err
 		}
@@ -949,12 +1041,17 @@ func (p *Player) SetHWDec(mode HWDecMode) error {
 // CurrentHWDec returns the active hardware decoder reported by libmpv
 // (for example "videotoolbox", or "" / "no" when software decoding is active).
 func (p *Player) CurrentHWDec() string {
-	return p.Snapshot().CurrentHWDec
+	return p.loadSnap().CurrentHWDec
 }
 
 // SetPropertyString is an escape hatch for setting an arbitrary libmpv property.
 func (p *Player) SetPropertyString(name, value string) error {
-	return p.withCommand(func() error { return p.client.SetPropertyString(name, value) })
+	return p.withCommand(func() error {
+		p.markVisualDirty()
+		p.statsMetaGen.Add(1)
+		p.ssCache = screenshotCache{}
+		return p.client.SetPropertyString(name, value)
+	})
 }
 
 // GetPropertyString is an escape hatch for querying an arbitrary libmpv property.
@@ -978,9 +1075,14 @@ func (p *Player) tune(apply func() error, update func(*Snapshot), redraw bool) e
 		if err := apply(); err != nil {
 			return err
 		}
+		if redraw {
+			p.markVisualDirty()
+			p.ssCache = screenshotCache{}
+		}
 		if update != nil {
 			p.mu.Lock()
 			update(&p.snap)
+			p.publishSnapLocked()
 			p.mu.Unlock()
 		}
 		if redraw && p.renderer != nil {
@@ -1070,6 +1172,8 @@ func (p *Player) FrameBackStep() error {
 
 func (p *Player) positionCommand(args ...string) error {
 	return p.withCommand(func() error {
+		p.markVisualDirty()
+		p.ssCache = screenshotCache{}
 		p.posForce.Store(true)
 		return p.client.Command(args...)
 	})
@@ -1098,6 +1202,10 @@ func (p *Player) Close() error {
 
 	p.cmdMu.Lock()
 	p.closed.Store(true)
+	p.markVisualDirty()
+	p.statsMetaGen.Add(1)
+	p.ssCache = screenshotCache{}
+	p.statsMeta = statsMetaCache{}
 	if p.power != nil {
 		p.power.close()
 	}
@@ -1238,6 +1346,23 @@ func (p *Player) applyHTTPConfig(headers map[string]string, ua, ref string) erro
 // cleanHeaderKey strips CR, LF and ':' (which would allow header injection or
 // malformed "Key: Value" fields) and surrounding whitespace from a header name.
 func cleanHeaderKey(k string) string {
+	// Fast path: check if key is already clean (no CR, LF, ':', or outer whitespace).
+	clean := true
+	n := len(k)
+	if n > 0 && (k[0] <= ' ' || k[n-1] <= ' ') {
+		clean = false
+	} else {
+		for i := range n {
+			c := k[i]
+			if c == '\r' || c == '\n' || c == ':' || c >= 0x80 {
+				clean = false
+				break
+			}
+		}
+	}
+	if clean {
+		return k
+	}
 	k = strings.Map(func(r rune) rune {
 		switch r {
 		case '\r', '\n', ':':
@@ -1246,6 +1371,13 @@ func cleanHeaderKey(k string) string {
 		return r
 	}, k)
 	return strings.TrimSpace(k)
+}
+
+func stripCRLF(v string) string {
+	if strings.IndexByte(v, '\r') < 0 && strings.IndexByte(v, '\n') < 0 {
+		return v
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(v, "\r", ""), "\n", "")
 }
 
 // mergeHeaders returns base overlaid with override, where override keys
@@ -1278,23 +1410,36 @@ func splitHTTPHeaders(headers map[string]string, ua, ref string) (fields []strin
 	if len(headers) == 0 {
 		return nil, outUA, outRef
 	}
-	keys := slices.Sorted(maps.Keys(headers))
+	var keyStack [8]string
+	var keys []string
+	if len(headers) <= len(keyStack) {
+		keys = keyStack[:0]
+	} else {
+		keys = make([]string, 0, len(headers))
+	}
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
 	for _, k := range keys {
 		cleanKey := cleanHeaderKey(k)
 		if cleanKey == "" {
 			continue
 		}
-		v := strings.ReplaceAll(strings.ReplaceAll(headers[k], "\r", ""), "\n", "")
-		switch strings.ToLower(cleanKey) {
-		case "user-agent":
+		v := stripCRLF(headers[k])
+		switch {
+		case strings.EqualFold(cleanKey, "user-agent"):
 			if outUA == "" {
 				outUA = v
 			}
-		case "referer", "referrer":
+		case strings.EqualFold(cleanKey, "referer") || strings.EqualFold(cleanKey, "referrer"):
 			if outRef == "" {
 				outRef = v
 			}
 		default:
+			if fields == nil {
+				fields = make([]string, 0, len(keys))
+			}
 			fields = append(fields, cleanKey+": "+v)
 		}
 	}
@@ -1346,35 +1491,45 @@ func (p *Player) eventLoop() {
 				)
 			}
 		case mpv.EventStartFile:
+			p.markVisualDirty()
+			p.statsMetaGen.Add(1)
 			p.mu.Lock()
 			p.fileLoaded = false
 			p.eofNotified = false
 			p.snap.State = StateLoading
 			p.snap.Err = nil
 			p.snap.EOF = false
+			p.publishSnapLocked()
 			p.mu.Unlock()
 			p.posForce.Store(true)
 			p.notifyUI()
 		case mpv.EventFileLoaded:
+			p.markVisualDirty()
+			p.statsMetaGen.Add(1)
 			p.mu.Lock()
 			p.fileLoaded = true
 			p.recomputeStateLocked()
+			p.publishSnapLocked()
 			p.mu.Unlock()
 			p.refreshTracks()
 			p.refreshChapters()
 			p.refreshCacheRanges(true)
 			p.notifyUI()
 		case mpv.EventSeek, mpv.EventPlaybackRestart:
+			p.markVisualDirty()
 			// Deliver the post-seek position without throttling.
 			p.posForce.Store(true)
 		case mpv.EventEndFile:
 			p.handleEndFile(ev)
 		case mpv.EventVideoReconfig:
+			p.markVisualDirty()
+			p.statsMetaGen.Add(1)
 			if dw, err1 := p.client.GetPropertyInt64("video-params/dw"); err1 == nil && dw > 0 {
 				if dh, err2 := p.client.GetPropertyInt64("video-params/dh"); err2 == nil && dh > 0 {
 					p.mu.Lock()
 					p.snap.VideoWidth = int(dw)
 					p.snap.VideoHeight = int(dh)
+					p.publishSnapLocked()
 					p.mu.Unlock()
 					p.renderer.SetVideoSize(int(dw), int(dh))
 					p.notifyUI()
@@ -1398,6 +1553,8 @@ func (p *Player) handleEndFile(ev *mpv.Event) {
 			endErr = &mpv.Error{Code: ef.Error, Op: "playback", Msg: mpv.ErrorString(ef.Error)}
 		}
 	}
+	p.markVisualDirty()
+	p.statsMetaGen.Add(1)
 	p.mu.Lock()
 	// The KeepOpen EOF callback was already delivered for this file: do not
 	// report the same ending again when it is later stopped or replaced.
@@ -1415,6 +1572,7 @@ func (p *Player) handleEndFile(ev *mpv.Event) {
 		p.resetMediaLocked()
 		p.snap.State = StateIdle
 	}
+	p.publishSnapLocked()
 	p.mu.Unlock()
 	p.notifyUI()
 	if deliver && p.opts.OnEndFile != nil && !p.closing.Load() {
@@ -1435,12 +1593,49 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 		return
 	}
 
+	// Fast path for high-frequency time-pos updates: avoid publishing a new
+	// heap *Snapshot on every tick by updating posNano atomically under p.mu.
+	if id == propTimePos {
+		changed := false
+		p.mu.Lock()
+		switch {
+		case ep.Format == mpv.FormatDouble && ep.Data != nil && p.fileLoaded:
+			pos := max(durationFromSeconds(*(*float64)(ep.Data)), 0)
+			if pos != p.snap.Position {
+				p.visualGen.Add(1)
+			}
+			p.snap.Position = pos
+			p.posNano.Store(int64(pos))
+			since := time.Duration(time.Now().UnixNano() - p.lastNotify.Load())
+			if p.posForce.Swap(false) || since >= posNotifyInterval {
+				changed = true
+			} else {
+				p.posPending.Store(true)
+			}
+		case ep.Format == mpv.FormatNone:
+			if p.snap.Position != 0 {
+				p.visualGen.Add(1)
+			}
+			p.snap.Position = 0
+			p.posNano.Store(0)
+			changed = true
+		}
+		p.mu.Unlock()
+		if changed {
+			p.notifyUI()
+		}
+		return
+	}
+
 	changed := false
+	snapDirty := false
 	tracksChanged := false
 	chaptersChanged := false
 	cacheChanged := false
 	colorChanged := false
 	eofReached := false
+	visualDirty := false
+	statsDirty := false
 	var newW, newH int
 	var colorMatrixStr, colorLevelsStr string
 	isNone := ep.Format == mpv.FormatNone
@@ -1455,44 +1650,30 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 		if hasFlag {
 			p.snap.Paused = *(*int32)(ep.Data) != 0
 			p.recomputeStateLocked()
-			changed = true
-		}
-	case propTimePos:
-		switch {
-		case hasDouble && p.fileLoaded:
-			p.snap.Position = max(durationFromSeconds(*(*float64)(ep.Data)), 0)
-			since := time.Duration(time.Now().UnixNano() - p.lastNotify.Load())
-			if p.posForce.Swap(false) || since >= posNotifyInterval {
-				changed = true
-			} else {
-				p.posPending.Store(true)
-			}
-		case isNone:
-			p.snap.Position = 0
-			changed = true
+			changed, snapDirty, visualDirty = true, true, true
 		}
 	case propDuration:
 		if hasDouble {
 			p.snap.Duration = max(durationFromSeconds(*(*float64)(ep.Data)), 0)
-			changed = true
+			changed, snapDirty = true, true
 		} else if isNone {
 			p.snap.Duration = 0
-			changed = true
+			changed, snapDirty = true, true
 		}
 	case propVolume:
 		if hasDouble {
 			p.snap.Volume = *(*float64)(ep.Data)
-			changed = true
+			changed, snapDirty = true, true
 		}
 	case propMute:
 		if hasFlag {
 			p.snap.Muted = *(*int32)(ep.Data) != 0
-			changed = true
+			changed, snapDirty = true, true
 		}
 	case propSpeed:
 		if hasDouble {
 			p.snap.Speed = *(*float64)(ep.Data)
-			changed = true
+			changed, snapDirty = true, true
 		}
 	case propEOFReached:
 		if hasFlag {
@@ -1510,88 +1691,88 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 				p.eofNotified = false
 			}
 			p.recomputeStateLocked()
-			changed = true
+			changed, snapDirty, visualDirty = true, true, true
 		}
 	case propSeekable:
 		if hasFlag {
 			p.snap.Seekable = *(*int32)(ep.Data) != 0
-			changed = true
+			changed, snapDirty = true, true
 		} else if isNone {
 			p.snap.Seekable = false
-			changed = true
+			changed, snapDirty = true, true
 		}
 	case propPausedForCache:
 		if hasFlag {
 			p.snap.Buffering = *(*int32)(ep.Data) != 0
 			p.recomputeStateLocked()
-			changed = true
+			changed, snapDirty = true, true
 		}
 	case propVideoDW:
 		if hasInt {
 			p.snap.VideoWidth = int(*(*int64)(ep.Data))
 			newW, newH = p.snap.VideoWidth, p.snap.VideoHeight
-			changed = true
+			changed, snapDirty, visualDirty, statsDirty = true, true, true, true
 		} else if isNone {
 			p.snap.VideoWidth = 0
-			changed = true
+			changed, snapDirty, visualDirty, statsDirty = true, true, true, true
 		}
 	case propVideoDH:
 		if hasInt {
 			p.snap.VideoHeight = int(*(*int64)(ep.Data))
 			newW, newH = p.snap.VideoWidth, p.snap.VideoHeight
-			changed = true
+			changed, snapDirty, visualDirty, statsDirty = true, true, true, true
 		} else if isNone {
 			p.snap.VideoHeight = 0
-			changed = true
+			changed, snapDirty, visualDirty, statsDirty = true, true, true, true
 		}
 	case propHWDecCurrent:
 		if hasStr {
 			p.snap.CurrentHWDec = mpv.GoString(*(*unsafe.Pointer)(ep.Data))
-			changed = true
+			changed, snapDirty, statsDirty = true, true, true
 		} else if isNone {
 			p.snap.CurrentHWDec = ""
-			changed = true
+			changed, snapDirty, statsDirty = true, true, true
 		}
 	case propAID:
 		if hasStr {
 			p.snap.AudioTrackID = parseTrackID(mpv.GoString(*(*unsafe.Pointer)(ep.Data)))
 			tracksChanged = true
-			changed = true
+			changed, snapDirty, statsDirty = true, true, true
 		} else if isNone {
 			p.snap.AudioTrackID = 0
-			changed = true
+			changed, snapDirty, statsDirty = true, true, true
 		}
 	case propSID:
 		if hasStr {
 			p.snap.SubTrackID = parseTrackID(mpv.GoString(*(*unsafe.Pointer)(ep.Data)))
 			tracksChanged = true
-			changed = true
+			changed, snapDirty, visualDirty = true, true, true
 		} else if isNone {
 			p.snap.SubTrackID = 0
-			changed = true
+			changed, snapDirty, visualDirty = true, true, true
 		}
 	case propSubVisibility:
 		if hasFlag {
 			p.snap.SubVisible = *(*int32)(ep.Data) != 0
-			changed = true
+			changed, snapDirty, visualDirty = true, true, true
 		}
 	case propSecondarySID:
 		if hasStr {
 			p.snap.SecondarySubTrackID = parseTrackID(mpv.GoString(*(*unsafe.Pointer)(ep.Data)))
 			tracksChanged = true
-			changed = true
+			changed, snapDirty, visualDirty = true, true, true
 		} else if isNone {
 			p.snap.SecondarySubTrackID = 0
-			changed = true
+			changed, snapDirty, visualDirty = true, true, true
 		}
 	case propSecondarySubVis:
 		if hasFlag {
 			p.snap.SecondarySubVisible = *(*int32)(ep.Data) != 0
-			changed = true
+			changed, snapDirty, visualDirty = true, true, true
 		}
 	case propTrackListCount:
 		tracksChanged = true
-		changed = true
+		changed, statsDirty = true, true
 	case propChapter:
 		if hasInt {
 			ch := int(*(*int64)(ep.Data))
@@ -1600,11 +1781,11 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 			}
 			if p.snap.Chapter != ch {
 				p.snap.Chapter = ch
-				changed = true
+				changed, snapDirty = true, true
 			}
 		} else if isNone && p.snap.Chapter != -1 {
 			p.snap.Chapter = -1
-			changed = true
+			changed, snapDirty = true, true
 		}
 	case propChapterListCount:
 		chaptersChanged = true
@@ -1612,6 +1793,7 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 	case propCacheDuration:
 		if hasDouble && p.fileLoaded {
 			p.snap.CacheDuration = max(durationFromSeconds(*(*float64)(ep.Data)), 0)
+			snapDirty = true
 			cacheChanged = true
 			since := time.Duration(time.Now().UnixNano() - p.lastNotify.Load())
 			if since >= posNotifyInterval {
@@ -1622,7 +1804,7 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 		} else if isNone && p.snap.CacheDuration != 0 {
 			p.snap.CacheDuration = 0
 			p.snap.CachedRanges = nil
-			changed = true
+			changed, snapDirty = true, true
 		}
 	case propColorMatrix:
 		next := ""
@@ -1632,7 +1814,7 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 		if next != p.colorMatrixStr {
 			p.colorMatrixStr = next
 			colorMatrixStr, colorLevelsStr = p.colorMatrixStr, p.colorLevelsStr
-			colorChanged = true
+			colorChanged, visualDirty, statsDirty = true, true, true
 		}
 	case propColorLevels:
 		next := ""
@@ -1642,43 +1824,52 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 		if next != p.colorLevelsStr {
 			p.colorLevelsStr = next
 			colorMatrixStr, colorLevelsStr = p.colorMatrixStr, p.colorLevelsStr
-			colorChanged = true
+			colorChanged, visualDirty, statsDirty = true, true, true
 		}
 	case propMediaTitle:
 		if hasStr {
 			p.snap.MediaTitle = mpv.GoString(*(*unsafe.Pointer)(ep.Data))
-			changed = true
+			changed, snapDirty = true, true
 		} else if isNone {
 			p.snap.MediaTitle = ""
-			changed = true
+			changed, snapDirty = true, true
 		}
 	case propSubDelay:
 		if hasDouble {
 			p.snap.SubDelay = durationFromSeconds(*(*float64)(ep.Data))
-			changed = true
+			changed, snapDirty, visualDirty = true, true, true
 		}
 	case propAudioDelay:
 		if hasDouble {
 			p.snap.AudioDelay = durationFromSeconds(*(*float64)(ep.Data))
-			changed = true
+			changed, snapDirty = true, true
 		}
 	case propSubScale:
 		if hasDouble {
 			p.snap.SubScale = *(*float64)(ep.Data)
-			changed = true
+			changed, snapDirty, visualDirty = true, true, true
 		}
 	case propSubPos:
 		if hasDouble {
 			p.snap.SubPos = int(math.Round(*(*float64)(ep.Data)))
-			changed = true
+			changed, snapDirty, visualDirty = true, true, true
 		}
 	case propPanscan:
 		if hasDouble {
 			p.snap.Panscan = *(*float64)(ep.Data)
-			changed = true
+			changed, snapDirty, visualDirty = true, true, true
 		}
 	}
+	if snapDirty {
+		p.publishSnapLocked()
+	}
 	p.mu.Unlock()
+	if visualDirty {
+		p.markVisualDirty()
+	}
+	if statsDirty {
+		p.statsMetaGen.Add(1)
+	}
 
 	if newW > 0 && newH > 0 {
 		p.renderer.SetVideoSize(newW, newH)
@@ -1720,7 +1911,14 @@ func (p *Player) refreshVideoRotate() {
 		p.mu.Lock()
 		changed = p.snap.VideoRotate != deg
 		p.snap.VideoRotate = deg
+		if changed {
+			p.publishSnapLocked()
+		}
 		p.mu.Unlock()
+		if changed {
+			p.markVisualDirty()
+			p.ssCache = screenshotCache{}
+		}
 		return nil
 	})
 	if err == nil && changed {
@@ -1800,6 +1998,7 @@ func (p *Player) refreshTracks() {
 	p.snap.AudioTrackID = activeAudio
 	p.snap.SubTrackID = activeSub
 	p.snap.SecondarySubTrackID = activeSecSub
+	p.publishSnapLocked()
 	p.mu.Unlock()
 }
 
@@ -1820,6 +2019,7 @@ func (p *Player) refreshChapters() {
 	} else {
 		p.snap.Chapter = cur
 	}
+	p.publishSnapLocked()
 	p.mu.Unlock()
 }
 
@@ -1840,6 +2040,7 @@ func (p *Player) refreshCacheRanges(force bool) {
 	ranges := parseCacheRanges(raw)
 	p.mu.Lock()
 	p.snap.CachedRanges = ranges
+	p.publishSnapLocked()
 	p.mu.Unlock()
 }
 

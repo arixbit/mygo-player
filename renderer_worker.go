@@ -49,7 +49,7 @@ func (r *renderWorker) SetViewportSize(w, h int) { r.setSize(&r.viewport, w, h) 
 
 func (r *renderWorker) SetVideoSize(w, h int) { r.setSize(&r.video, w, h) }
 
-func (r *renderWorker) setSize(size *renderSize, w, h int) {
+func (r *renderWorker) setSize(size *renderSize, w, h int) bool {
 	if r.software {
 		w, h = normalizeSWDim(w, h)
 	} else {
@@ -63,6 +63,7 @@ func (r *renderWorker) setSize(size *renderSize, w, h int) {
 	if changed {
 		r.RequestRedraw()
 	}
+	return changed
 }
 
 func (r *renderWorker) SetMaxSWRenderDim(maxDim int) {

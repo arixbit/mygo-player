@@ -332,7 +332,7 @@ func renderSWNV12(rctx *mpv.RenderContext, buf *swFrameBuf, w, h int, matrix ui.
 	if blockForTargetTime {
 		block = 1
 	}
-	params := []mpv.RenderParam{
+	params := [6]mpv.RenderParam{
 		{Type: mpv.RenderParamSWSize, Data: unsafe.Pointer(&size[0])},
 		{Type: mpv.RenderParamSWFormat, Data: unsafe.Pointer(&swFmtNV12[0])},
 		{Type: mpv.RenderParamSWStride, Data: unsafe.Pointer(&stride)},
@@ -340,7 +340,7 @@ func renderSWNV12(rctx *mpv.RenderContext, buf *swFrameBuf, w, h int, matrix ui.
 		{Type: mpv.RenderParamBlockForTargetTime, Data: unsafe.Pointer(&block)},
 		{Type: mpv.RenderParamInvalid},
 	}
-	err := rctx.Render(params)
+	err := rctx.Render(params[:])
 	runtime.KeepAlive(&size)
 	runtime.KeepAlive(&stride)
 	runtime.KeepAlive(&block)
@@ -355,7 +355,7 @@ func renderSWRGBA(rctx *mpv.RenderContext, buf *swFrameBuf, w, h int, blockForTa
 	if blockForTargetTime {
 		block = 1
 	}
-	params := []mpv.RenderParam{
+	params := [6]mpv.RenderParam{
 		{Type: mpv.RenderParamSWSize, Data: unsafe.Pointer(&size[0])},
 		{Type: mpv.RenderParamSWFormat, Data: unsafe.Pointer(&swFmtRGB0[0])},
 		{Type: mpv.RenderParamSWStride, Data: unsafe.Pointer(&stride)},
@@ -363,7 +363,7 @@ func renderSWRGBA(rctx *mpv.RenderContext, buf *swFrameBuf, w, h int, blockForTa
 		{Type: mpv.RenderParamBlockForTargetTime, Data: unsafe.Pointer(&block)},
 		{Type: mpv.RenderParamInvalid},
 	}
-	err := rctx.Render(params)
+	err := rctx.Render(params[:])
 	runtime.KeepAlive(&size)
 	runtime.KeepAlive(&stride)
 	runtime.KeepAlive(&block)
@@ -375,18 +375,7 @@ func renderSWRGBA(rctx *mpv.RenderContext, buf *swFrameBuf, w, h int, blockForTa
 }
 
 func fillOpaqueAlpha(pix []byte) {
-	// Set four alpha bytes per iteration without reading the RGB bytes.
-	for len(pix) >= 16 {
-		chunk := pix[:16]
-		chunk[3] = 0xff
-		chunk[7] = 0xff
-		chunk[11] = 0xff
-		chunk[15] = 0xff
-		pix = pix[16:]
-	}
-	for i := 3; i < len(pix); i += 4 {
-		pix[i] = 0xff
-	}
+	fillOpaqueAlphaParallel(pix)
 }
 
 func clampRenderDim(v int) int {

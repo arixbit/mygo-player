@@ -60,6 +60,7 @@ var (
 	loaded     bool
 	loadedPath string
 	fns        libFuncs
+	syms       libSyms
 )
 
 // Configure sets the embedded mygo-plugin.json manifest and package directory
@@ -130,16 +131,19 @@ func Load() error {
 		return err
 	}
 	var bound libFuncs
+	var boundSyms libSyms
 	if lib != nil {
 		if err := lib.Bind(&bound); err != nil {
 			return fmt.Errorf("mpv: %w", err)
 		}
-	} else if err := bindPathWithFFI(path, &bound); err != nil {
+		bindFastSyms(lib, &boundSyms)
+	} else if err := bindPathWithFFIAndSyms(path, &bound, &boundSyms); err != nil {
 		return err
 	}
 	// Publish symbols only after a complete, successful bind so a failed
 	// attempt can never leave fns partially populated.
 	fns = bound
+	syms = boundSyms
 	loadedPath = path
 	loaded = true
 	return nil
@@ -180,8 +184,12 @@ var errorTexts = map[ErrorCode]string{
 }
 
 // ErrorString returns a human-readable description of an mpv error code,
-// preferring libmpv's own mpv_error_string when the library is loaded.
+// preferring the static table for known codes (verified against libmpv's
+// mpv_error_string) and falling back to libmpv for any other code.
 func ErrorString(code ErrorCode) string {
+	if s, ok := errorTexts[code]; ok {
+		return s
+	}
 	loadMu.Lock()
 	ok := loaded && fns.ErrorString != nil
 	loadMu.Unlock()
@@ -189,9 +197,6 @@ func ErrorString(code ErrorCode) string {
 		if s := fns.ErrorString(int32(code)); s != "" && s != "unknown error" {
 			return s
 		}
-	}
-	if s, ok := errorTexts[code]; ok {
-		return s
 	}
 	return fmt.Sprintf("unknown error %d", int32(code))
 }
@@ -292,6 +297,10 @@ func devSystemLibCandidates(goos, goarch, wd, exeDir, pkgDir string) []string {
 }
 
 func bindPathWithFFI(path string, target *libFuncs) error {
+	return bindPathWithFFIAndSyms(path, target, nil)
+}
+
+func bindPathWithFFIAndSyms(path string, target *libFuncs, fast *libSyms) error {
 	if !platformSupported {
 		return fmt.Errorf("mpv: %s/%s: %w", runtime.GOOS, runtime.GOARCH, errors.ErrUnsupported)
 	}
@@ -315,8 +324,12 @@ func bindPathWithFFI(path string, target *libFuncs) error {
 		}
 	}()
 
-	if err := ffi.New("mpv", nil).Bind(target); err != nil {
+	lib := ffi.New("mpv", nil)
+	if err := lib.Bind(target); err != nil {
 		return fmt.Errorf("mpv: %w", err)
+	}
+	if fast != nil {
+		bindFastSyms(lib, fast)
 	}
 	return nil
 }

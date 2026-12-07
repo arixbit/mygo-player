@@ -17,10 +17,12 @@ import (
 // purpose; callers that show several tracks with the same name can append
 // them to tell the tracks apart.
 func (t Track) DisplayName() string {
-	var parts []string
+	var parts [3]string
+	n := 0
 	lang := LanguageName(t.Lang)
 	if lang != "" {
-		parts = append(parts, lang)
+		parts[n] = lang
+		n++
 	}
 	title := strings.TrimSpace(t.Title)
 	file, raw := "", ""
@@ -30,20 +32,38 @@ func (t Track) DisplayName() string {
 	// libmpv titles external subtitles by their file name, or the part of
 	// it that differs from the video ("srt", "en.srt"), which is noise;
 	// for a URL it includes the query, which may carry credentials.
-	if file != "" && (title == "" || strings.HasSuffix(strings.ToLower(raw), strings.ToLower(title)) ||
+	if file != "" && (title == "" || hasSuffixFold(raw, title) ||
 		strings.Contains(t.ExternalFilename, "://") && inURL(title, t.ExternalFilename)) {
 		title = file
 	}
 	if title != "" && !strings.EqualFold(title, lang) && !strings.EqualFold(title, t.Lang) {
-		parts = append(parts, title)
+		parts[n] = title
+		n++
 	}
 	if t.Forced {
-		parts = append(parts, "Forced")
+		parts[n] = "Forced"
+		n++
 	}
-	if len(parts) == 0 {
+	switch n {
+	case 0:
 		return "Track " + strconv.FormatInt(t.ID, 10)
+	case 1:
+		return parts[0]
+	case 2:
+		return parts[0] + " · " + parts[1]
+	default:
+		return parts[0] + " · " + parts[1] + " · " + parts[2]
 	}
-	return strings.Join(parts, " · ")
+}
+
+func hasSuffixFold(s, suffix string) bool {
+	if len(suffix) == 0 {
+		return true
+	}
+	if len(s) < len(suffix) {
+		return false
+	}
+	return strings.EqualFold(s[len(s)-len(suffix):], suffix)
 }
 
 // externalName returns the name to show for an external track's file, and
@@ -88,18 +108,58 @@ func inURL(title, u string) bool {
 // no single language ("und", "mul", "mis", "zxx") and empty codes return "",
 // so that callers fall back to the track's title.
 func LanguageName(code string) string {
-	c := strings.ToLower(strings.TrimSpace(code))
+	c := strings.TrimSpace(code)
 	if i := strings.IndexAny(c, "-_"); i > 0 {
 		c = c[:i]
 	}
-	switch c {
+	if len(c) == 0 {
+		return ""
+	}
+	// Fast path for short ASCII codes (all ISO 639-1/2/3 codes are 2-3 ASCII letters):
+	// lowercase into a stack buffer for zero-alloc map lookup.
+	var lowBuf [16]byte
+	if len(c) <= len(lowBuf) {
+		ascii := true
+		for i := range len(c) {
+			b := c[i]
+			if b >= 0x80 {
+				ascii = false
+				break
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			lowBuf[i] = b
+		}
+		if ascii {
+			key := string(lowBuf[:len(c)]) // Go compiler does not allocate for map lookup or switch!
+			switch key {
+			case "und", "unk", "mis", "zxx", "mul":
+				return ""
+			}
+			if name, ok := languageNames[key]; ok {
+				return name
+			}
+			// Unknown code: return uppercased.
+			for i := range len(c) {
+				b := lowBuf[i]
+				if b >= 'a' && b <= 'z' {
+					b -= 'a' - 'A'
+				}
+				lowBuf[i] = b
+			}
+			return string(lowBuf[:len(c)])
+		}
+	}
+	low := strings.ToLower(c)
+	switch low {
 	case "", "und", "unk", "mis", "zxx", "mul":
 		return ""
 	}
-	if name, ok := languageNames[c]; ok {
+	if name, ok := languageNames[low]; ok {
 		return name
 	}
-	return strings.ToUpper(c)
+	return strings.ToUpper(low)
 }
 
 var languageNames = map[string]string{
