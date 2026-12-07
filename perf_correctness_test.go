@@ -3,6 +3,8 @@ package player
 import (
 	"bytes"
 	"crypto/sha256"
+	"os/exec"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -134,12 +136,17 @@ func TestScreenshotCacheConsistencyAndInvalidation(t *testing.T) {
 	}
 
 	// 2. Toggling subtitles must invalidate ScreenshotSubtitles cache and change pixels.
-	beforeSub := p.FramesRendered()
+	// Seek slightly forward after selecting subtitle track 1 so libmpv decodes
+	// the subtitle packet deterministically while paused.
 	if err := p.SelectSubtitleTrack(1); err != nil {
 		t.Fatalf("SelectSubtitleTrack(1): %v", err)
 	}
-	waitFor(t, 4*time.Second, "subtitle track rendered", func() bool {
-		return p.FramesRendered() > beforeSub
+	beforeSub := p.FramesRendered()
+	if err := p.Seek(500 * time.Millisecond); err != nil {
+		t.Fatalf("Seek(500ms): %v", err)
+	}
+	waitFor(t, 4*time.Second, "subtitle track rendered at 500ms", func() bool {
+		return p.FramesRendered() > beforeSub && p.Snapshot().Position >= 400*time.Millisecond
 	})
 	subOn, err := p.Screenshot(ScreenshotSubtitles)
 	if err != nil {
@@ -216,6 +223,13 @@ func TestScreenshotCacheConsistencyAndInvalidation(t *testing.T) {
 	if _, err := p.Screenshot(ScreenshotVideo); err != nil {
 		t.Fatalf("Screenshot(video warm): %v", err)
 	}
+	// Repeating SetRenderSize with unchanged dimensions (as View.Draw does on
+	// every UI repaint) must NOT invalidate the paused screenshot cache.
+	genBefore := p.visualGen.Load()
+	p.SetRenderSize(320, 240)
+	if p.visualGen.Load() != genBefore {
+		t.Fatal("SetRenderSize with unchanged dimensions bumped visualGen")
+	}
 	if err := p.Play(); err != nil {
 		t.Fatalf("Play: %v", err)
 	}
@@ -224,6 +238,98 @@ func TestScreenshotCacheConsistencyAndInvalidation(t *testing.T) {
 	p.cmdMu.Unlock()
 	if leaked {
 		t.Fatal("Play() did not release cached screenshot pixel buffer")
+	}
+}
+
+func TestScreenshotWindowNeverStaleAfterImmediateOpen(t *testing.T) {
+	ffmpeg := requireLibMPVAndFFmpeg(t)
+	tmp := t.TempDir()
+	redPath := filepath.Join(tmp, "red.mkv")
+	greenPath := filepath.Join(tmp, "green.mkv")
+	for _, spec := range [][2]string{
+		{"red", redPath},
+		{"green", greenPath},
+	} {
+		cmd := exec.Command(ffmpeg,
+			"-y", "-hide_banner", "-loglevel", "error",
+			"-f", "lavfi", "-i", "color=c="+spec[0]+":s=320x240:r=24:d=2",
+			"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+			spec[1],
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("ffmpeg %s: %v\n%s", spec[0], err, out)
+		}
+	}
+
+	p := newTestPlayer(t, Options{})
+	p.SetRenderSize(320, 240)
+	if err := p.Open(redPath, OpenOptions{Paused: true}); err != nil {
+		t.Fatalf("Open red: %v", err)
+	}
+	waitFor(t, 8*time.Second, "red frame rendered", func() bool {
+		return p.FramesRendered() > 0 && p.Snapshot().State == StatePaused
+	})
+	redImg, err := p.Screenshot(ScreenshotWindow)
+	if err != nil {
+		t.Fatalf("Screenshot red: %v", err)
+	}
+	if c := redImg.RGBAAt(160, 120); c.R < 180 || c.G > 60 {
+		t.Fatalf("red clip center = %+v, want RED", c)
+	}
+
+	// Open a same-dimension green clip and call ScreenshotWindow immediately
+	// once fileLoaded becomes true, WITHOUT waiting for FramesRendered().
+	if err := p.Open(greenPath, OpenOptions{Paused: true}); err != nil {
+		t.Fatalf("Open green: %v", err)
+	}
+	waitFor(t, 8*time.Second, "green file loaded", func() bool {
+		return p.Snapshot().State == StatePaused
+	})
+	greenImg, err := p.Screenshot(ScreenshotWindow)
+	if err != nil {
+		t.Fatalf("Screenshot green immediately after Open: %v", err)
+	}
+	if c := greenImg.RGBAAt(160, 120); c.G < 100 || c.R > 60 {
+		t.Fatalf("green clip center immediately after Open = %+v, want GREEN (stale red IOSurface!)", c)
+	}
+}
+
+func TestStatsAudioOnlyMetadataNotCachedEmpty(t *testing.T) {
+	ffmpeg := requireLibMPVAndFFmpeg(t)
+	audioPath := filepath.Join(t.TempDir(), "tone.mka")
+	cmd := exec.Command(ffmpeg,
+		"-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2",
+		"-c:a", "aac", audioPath,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg audio: %v\n%s", err, out)
+	}
+
+	p := newTestPlayer(t, Options{})
+	if err := p.Open(audioPath, OpenOptions{Paused: false}); err != nil {
+		t.Fatalf("Open audio: %v", err)
+	}
+
+	// Hammer Stats() starting immediately after Open (before decoders finish)
+	// and verify we eventually observe populated AudioCodec & AudioSampleRate
+	// rather than permanently caching empty startup metadata.
+	var last PlaybackStats
+	waitFor(t, 8*time.Second, "audio-only Stats populated", func() bool {
+		st, err := p.Stats()
+		if err != nil {
+			return false
+		}
+		last = st
+		return st.FileFormat != "" && st.AudioCodec != "" && st.AudioSampleRate == 44100
+	})
+	// Once populated, subsequent Stats() calls must retain those exact values.
+	st2, err := p.Stats()
+	if err != nil {
+		t.Fatalf("Stats second call: %v", err)
+	}
+	if st2.AudioCodec != last.AudioCodec || st2.AudioSampleRate != 44100 {
+		t.Fatalf("cached Stats mismatch: got %+v, want codec=%q rate=44100", st2, last.AudioCodec)
 	}
 }
 

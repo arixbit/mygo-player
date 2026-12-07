@@ -306,11 +306,32 @@ type darwinRenderer struct {
 	lastSurface uintptr // retained IOSurfaceRef of latest completed frame
 	lastW       int
 	lastH       int
-	surfaceDirty atomic.Bool
+	// dirtyGen is bumped on any mutation that can change the rendered frame;
+	// renderedGen records the dirtyGen snapshot observed BEFORE rctx.Render
+	// began. ReadLastSurfaceRGBA only succeeds when renderedGen == dirtyGen,
+	// closing any race with an in-flight render of an older frame.
+	dirtyGen    atomic.Uint64
+	renderedGen atomic.Uint64
+}
+
+func (r *darwinRenderer) MarkSurfaceDirty() {
+	r.dirtyGen.Add(1)
+}
+
+func (r *darwinRenderer) SetViewportSize(w, h int) {
+	if r.renderWorker.setSize(&r.viewport, w, h) {
+		r.dirtyGen.Add(1)
+	}
+}
+
+func (r *darwinRenderer) SetVideoSize(w, h int) {
+	if r.renderWorker.setSize(&r.video, w, h) {
+		r.dirtyGen.Add(1)
+	}
 }
 
 func (r *darwinRenderer) RequestRedraw() {
-	r.surfaceDirty.Store(true)
+	r.dirtyGen.Add(1)
 	r.renderWorker.RequestRedraw()
 }
 
@@ -334,7 +355,8 @@ func (r *darwinRenderer) setLastSurface(surf uintptr, w, h int) {
 // libmpv's slow OpenGL glReadPixels screenshot path. Returns (nil, false) if
 // no clean, up-to-date IOSurface is available.
 func (r *darwinRenderer) ReadLastSurfaceRGBA() (*image.RGBA, bool) {
-	if r.surfaceDirty.Load() || r.forceRedraw.Load() {
+	dirty := r.dirtyGen.Load()
+	if r.renderedGen.Load() != dirty || r.forceRedraw.Load() {
 		return nil, false
 	}
 	if darwinGL.symIOSurfaceLock == 0 || darwinGL.symIOSurfaceUnlock == 0 ||
@@ -485,6 +507,10 @@ func (r *darwinRenderer) run(ready chan<- error) {
 	}
 
 	r.renderFrames(rctx, func(w, h int, _ bool) bool {
+		// Snapshot dirtyGen BEFORE rendering so any concurrent Seek/Open/property
+		// mutation during rctx.Render keeps renderedGen < dirtyGen.
+		gen := r.dirtyGen.Load()
+
 		slot, err := pool.acquire(w, h, time.Now())
 		if err != nil {
 			return false
@@ -515,7 +541,7 @@ func (r *darwinRenderer) run(ready chan<- error) {
 		purego.SyscallN(darwinGL.symCFRetain, slot.surface)
 		r.tex.Present(slot.surface)
 		r.setLastSurface(slot.surface, w, h)
-		r.surfaceDirty.Store(false)
+		r.renderedGen.Store(gen)
 		return true
 	}, nil)
 }

@@ -61,9 +61,28 @@ func (p *Player) Stats() (PlaybackStats, error) {
 			if v, err := c.GetPropertyInt64("audio-params/samplerate"); err == nil {
 				next.AudioSampleRate = int(v)
 			}
-			// Only cache once media metadata is actually populated and no
-			// invalidation raced with our query.
-			if next.FileFormat != "" && p.statsMetaGen.Load() == gen {
+			// Only cache once the file is loaded, active track decoders have
+			// populated metadata, and no invalidation raced with our query.
+			p.mu.RLock()
+			loaded := p.fileLoaded
+			var expectVideo, expectAudio bool
+			for _, tr := range p.snap.Tracks {
+				if !tr.Selected {
+					continue
+				}
+				switch tr.Type {
+				case TrackVideo:
+					expectVideo = true
+				case TrackAudio:
+					expectAudio = true
+				}
+			}
+			p.mu.RUnlock()
+			ready := loaded && next.FileFormat != "" &&
+				(next.VideoCodec != "" || next.AudioCodec != "") &&
+				(!expectVideo || (next.VideoCodec != "" && next.VideoWidth > 0)) &&
+				(!expectAudio || (next.AudioCodec != "" && next.AudioSampleRate > 0))
+			if ready && p.statsMetaGen.Load() == gen {
 				next.valid = true
 				next.gen = gen
 			}

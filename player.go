@@ -42,6 +42,17 @@ type maxSWDimSetter interface {
 	SetMaxSWRenderDim(maxDim int)
 }
 
+type surfaceInvalidator interface {
+	MarkSurfaceDirty()
+}
+
+func (p *Player) markVisualDirty() {
+	p.visualGen.Add(1)
+	if inv, ok := p.renderer.(surfaceInvalidator); ok {
+		inv.MarkSurfaceDirty()
+	}
+}
+
 // Property observation userdata tokens.
 const (
 	propPause uint64 = iota + 1
@@ -409,8 +420,11 @@ func (p *Player) SetRenderSize(width, height int) {
 	if p == nil || p.closed.Load() || p.renderer == nil {
 		return
 	}
-	p.visualGen.Add(1)
+	prevW, prevH := p.renderer.FrameSize()
 	p.renderer.SetViewportSize(width, height)
+	if width != prevW || height != prevH {
+		p.visualGen.Add(1)
+	}
 }
 
 // SetMaxSWRenderDim updates the longest-side pixel cap used by software
@@ -554,7 +568,7 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 		_ = p.client.SetPropertyStringList("sub-files", nil)
 	}
 
-	p.visualGen.Add(1)
+	p.markVisualDirty()
 	p.statsMetaGen.Add(1)
 	p.ssCache = screenshotCache{}
 	p.statsMeta = statsMetaCache{}
@@ -612,7 +626,7 @@ func (p *Player) Play() error {
 
 // playLocked is Play. Caller holds cmdMu.
 func (p *Player) playLocked() error {
-	p.visualGen.Add(1)
+	p.markVisualDirty()
 	p.ssCache = screenshotCache{}
 	p.mu.RLock()
 	eof := p.snap.EOF
@@ -644,7 +658,7 @@ func (p *Player) playLocked() error {
 // Pause pauses playback.
 func (p *Player) Pause() error {
 	return p.withCommand(func() error {
-		p.visualGen.Add(1)
+		p.markVisualDirty()
 		p.ssCache = screenshotCache{}
 		return p.client.SetPropertyFlag("pause", true)
 	})
@@ -660,7 +674,7 @@ func (p *Player) TogglePause() error {
 	if p.closed.Load() {
 		return ErrClosed
 	}
-	p.visualGen.Add(1)
+	p.markVisualDirty()
 	p.ssCache = screenshotCache{}
 	paused, err := p.client.GetPropertyFlag("pause")
 	if err != nil {
@@ -680,7 +694,7 @@ func (p *Player) TogglePause() error {
 // track IDs, tracks and error).
 func (p *Player) Stop() error {
 	return p.commandAndNotify(func() error {
-		p.visualGen.Add(1)
+		p.markVisualDirty()
 		p.statsMetaGen.Add(1)
 		p.ssCache = screenshotCache{}
 		p.statsMeta = statsMetaCache{}
@@ -730,7 +744,7 @@ func (p *Player) SeekChapter(index int) error {
 		return fmt.Errorf("player: chapter index %d must be >= 0", index)
 	}
 	return p.withCommand(func() error {
-		p.visualGen.Add(1)
+		p.markVisualDirty()
 		p.ssCache = screenshotCache{}
 		p.posForce.Store(true)
 		return p.client.SetPropertyInt64("chapter", int64(index))
@@ -859,7 +873,7 @@ func (p *Player) DisableSubtitleTrack() error {
 // SetSubtitleVisible toggles subtitle rendering without changing the selected track.
 func (p *Player) SetSubtitleVisible(visible bool) error {
 	return p.withCommand(func() error {
-		p.visualGen.Add(1)
+		p.markVisualDirty()
 		p.ssCache = screenshotCache{}
 		if err := p.client.SetPropertyFlag("sub-visibility", visible); err != nil {
 			return err
@@ -892,7 +906,7 @@ func (p *Player) DisableSecondarySubtitleTrack() error {
 // changing the selected secondary track.
 func (p *Player) SetSecondarySubtitleVisible(visible bool) error {
 	return p.withCommand(func() error {
-		p.visualGen.Add(1)
+		p.markVisualDirty()
 		p.ssCache = screenshotCache{}
 		if err := p.client.SetPropertyFlag("secondary-sub-visibility", visible); err != nil {
 			return err
@@ -948,7 +962,7 @@ func (p *Player) AddSubtitleFile(path string, flags ...SubtitleFlag) error {
 
 func (p *Player) changeTracks(change func() error, redraw bool) error {
 	return p.commandAndNotify(func() error {
-		p.visualGen.Add(1)
+		p.markVisualDirty()
 		p.statsMetaGen.Add(1)
 		p.ssCache = screenshotCache{}
 		if err := change(); err != nil {
@@ -1033,7 +1047,7 @@ func (p *Player) CurrentHWDec() string {
 // SetPropertyString is an escape hatch for setting an arbitrary libmpv property.
 func (p *Player) SetPropertyString(name, value string) error {
 	return p.withCommand(func() error {
-		p.visualGen.Add(1)
+		p.markVisualDirty()
 		p.statsMetaGen.Add(1)
 		p.ssCache = screenshotCache{}
 		return p.client.SetPropertyString(name, value)
@@ -1062,7 +1076,7 @@ func (p *Player) tune(apply func() error, update func(*Snapshot), redraw bool) e
 			return err
 		}
 		if redraw {
-			p.visualGen.Add(1)
+			p.markVisualDirty()
 			p.ssCache = screenshotCache{}
 		}
 		if update != nil {
@@ -1158,7 +1172,7 @@ func (p *Player) FrameBackStep() error {
 
 func (p *Player) positionCommand(args ...string) error {
 	return p.withCommand(func() error {
-		p.visualGen.Add(1)
+		p.markVisualDirty()
 		p.ssCache = screenshotCache{}
 		p.posForce.Store(true)
 		return p.client.Command(args...)
@@ -1188,7 +1202,7 @@ func (p *Player) Close() error {
 
 	p.cmdMu.Lock()
 	p.closed.Store(true)
-	p.visualGen.Add(1)
+	p.markVisualDirty()
 	p.statsMetaGen.Add(1)
 	p.ssCache = screenshotCache{}
 	p.statsMeta = statsMetaCache{}
@@ -1477,7 +1491,7 @@ func (p *Player) eventLoop() {
 				)
 			}
 		case mpv.EventStartFile:
-			p.visualGen.Add(1)
+			p.markVisualDirty()
 			p.statsMetaGen.Add(1)
 			p.mu.Lock()
 			p.fileLoaded = false
@@ -1490,7 +1504,7 @@ func (p *Player) eventLoop() {
 			p.posForce.Store(true)
 			p.notifyUI()
 		case mpv.EventFileLoaded:
-			p.visualGen.Add(1)
+			p.markVisualDirty()
 			p.statsMetaGen.Add(1)
 			p.mu.Lock()
 			p.fileLoaded = true
@@ -1502,13 +1516,13 @@ func (p *Player) eventLoop() {
 			p.refreshCacheRanges(true)
 			p.notifyUI()
 		case mpv.EventSeek, mpv.EventPlaybackRestart:
-			p.visualGen.Add(1)
+			p.markVisualDirty()
 			// Deliver the post-seek position without throttling.
 			p.posForce.Store(true)
 		case mpv.EventEndFile:
 			p.handleEndFile(ev)
 		case mpv.EventVideoReconfig:
-			p.visualGen.Add(1)
+			p.markVisualDirty()
 			p.statsMetaGen.Add(1)
 			if dw, err1 := p.client.GetPropertyInt64("video-params/dw"); err1 == nil && dw > 0 {
 				if dh, err2 := p.client.GetPropertyInt64("video-params/dh"); err2 == nil && dh > 0 {
@@ -1539,7 +1553,7 @@ func (p *Player) handleEndFile(ev *mpv.Event) {
 			endErr = &mpv.Error{Code: ef.Error, Op: "playback", Msg: mpv.ErrorString(ef.Error)}
 		}
 	}
-	p.visualGen.Add(1)
+	p.markVisualDirty()
 	p.statsMetaGen.Add(1)
 	p.mu.Lock()
 	// The KeepOpen EOF callback was already delivered for this file: do not
@@ -1851,7 +1865,7 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 	}
 	p.mu.Unlock()
 	if visualDirty {
-		p.visualGen.Add(1)
+		p.markVisualDirty()
 	}
 	if statsDirty {
 		p.statsMetaGen.Add(1)
@@ -1902,7 +1916,7 @@ func (p *Player) refreshVideoRotate() {
 		}
 		p.mu.Unlock()
 		if changed {
-			p.visualGen.Add(1)
+			p.markVisualDirty()
 			p.ssCache = screenshotCache{}
 		}
 		return nil
