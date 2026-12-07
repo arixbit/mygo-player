@@ -110,35 +110,53 @@ func (c *Client) SetOptionFlag(name string, value bool) error {
 
 // Command executes an mpv command synchronously.
 func (c *Client) Command(args ...string) error {
-	h, err := c.ptr("command")
-	if err != nil {
-		return err
+	h := c.Handle()
+	if h == 0 {
+		return &Error{Code: ErrUninitialized, Op: "command", Msg: ErrNilClient.Error()}
 	}
 	ptrs := buildCStringArray(args)
-	err = checkErr("command", fns.Command(h, &ptrs[0]))
+	code := callCommand(h, &ptrs[0])
 	runtime.KeepAlive(ptrs)
-	return err
+	if code < 0 {
+		return checkErr("command", code)
+	}
+	return nil
 }
 
 // CommandNode executes an mpv command synchronously and decodes its structured
 // mpv_node result (for commands such as screenshot-raw).
 func (c *Client) CommandNode(args ...string) (any, error) {
-	h, err := c.ptr("command_node")
+	var out any
+	err := c.WithCommandNode(args, func(result Node) error {
+		out = decodeNode(result)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
+	return out, nil
+}
+
+// WithCommandNode executes an mpv command synchronously and invokes fn with
+// the raw C mpv_node before freeing it, avoiding intermediate Go copies for
+// large payloads such as screenshot-raw byte arrays.
+func (c *Client) WithCommandNode(args []string, fn func(Node) error) error {
+	h := c.Handle()
+	if h == 0 {
+		return &Error{Code: ErrUninitialized, Op: "command_node", Msg: ErrNilClient.Error()}
+	}
 	root, list, nodes, bufs := buildStringArrayNode(args)
 	var result Node
-	err = checkErr("command_node", fns.CommandNode(h, &root, &result))
+	code := callCommandNode(h, &root, &result)
 	runtime.KeepAlive(bufs)
 	runtime.KeepAlive(nodes)
 	runtime.KeepAlive(list)
 	runtime.KeepAlive(&root)
-	if err != nil {
-		return nil, err
+	if code < 0 {
+		return checkErr("command_node", code)
 	}
-	defer fns.FreeNodeContents(&result)
-	return decodeNode(result), nil
+	defer callFreeNodeContents(&result)
+	return fn(result)
 }
 
 // CommandAsync executes an mpv command asynchronously.
@@ -164,12 +182,14 @@ func (c *Client) CommandString(cmd string) error {
 
 // SetPropertyString sets a property as a string.
 func (c *Client) SetPropertyString(name, value string) error {
-	op := "set_property_string(" + name + ")"
-	h, err := c.ptr(op)
-	if err != nil {
-		return err
+	h := c.Handle()
+	if h == 0 {
+		return &Error{Code: ErrUninitialized, Op: "set_property_string(" + name + ")", Msg: ErrNilClient.Error()}
 	}
-	return checkErr(op, fns.SetPropertyStr(h, name, value))
+	if code := callSetPropertyStr(h, name, value); code < 0 {
+		return checkErr("set_property_string("+name+")", code)
+	}
+	return nil
 }
 
 // SetPropertyFlag sets a boolean property.
@@ -192,32 +212,36 @@ func (c *Client) SetPropertyFloat64(name string, value float64) error {
 }
 
 func (c *Client) setProperty(name string, format Format, value unsafe.Pointer) error {
-	op := "set_property(" + name + ")"
-	h, err := c.ptr(op)
-	if err != nil {
-		return err
+	h := c.Handle()
+	if h == 0 {
+		return &Error{Code: ErrUninitialized, Op: "set_property(" + name + ")", Msg: ErrNilClient.Error()}
 	}
-	err = checkErr(op, fns.SetProperty(h, name, int32(format), value))
+	code := callSetProperty(h, name, int32(format), value)
 	runtime.KeepAlive(value)
-	return err
+	if code < 0 {
+		return checkErr("set_property("+name+")", code)
+	}
+	return nil
 }
 
 // SetPropertyStringList sets a string-list property (such as http-header-fields)
 // using an MPV_FORMAT_NODE array so values containing commas or quotes need no
 // string escaping.
 func (c *Client) SetPropertyStringList(name string, items []string) error {
-	op := "set_property(" + name + ")"
-	h, err := c.ptr(op)
-	if err != nil {
-		return err
+	h := c.Handle()
+	if h == 0 {
+		return &Error{Code: ErrUninitialized, Op: "set_property(" + name + ")", Msg: ErrNilClient.Error()}
 	}
 	root, list, nodes, bufs := buildStringArrayNode(items)
-	err = checkErr(op, fns.SetProperty(h, name, int32(FormatNode), unsafe.Pointer(&root)))
+	code := callSetProperty(h, name, int32(FormatNode), unsafe.Pointer(&root))
 	runtime.KeepAlive(bufs)
 	runtime.KeepAlive(nodes)
 	runtime.KeepAlive(list)
 	runtime.KeepAlive(&root)
-	return err
+	if code < 0 {
+		return checkErr("set_property("+name+")", code)
+	}
+	return nil
 }
 
 func buildStringArrayNode(items []string) (Node, *NodeList, []Node, [][]byte) {
@@ -249,17 +273,17 @@ func buildStringArrayNode(items []string) (Node, *NodeList, []Node, [][]byte) {
 
 // GetPropertyString reads a property as a string.
 func (c *Client) GetPropertyString(name string) (string, error) {
-	op := "get_property_string(" + name + ")"
-	h, err := c.ptr(op)
-	if err != nil {
-		return "", err
+	h := c.Handle()
+	if h == 0 {
+		return "", &Error{Code: ErrUninitialized, Op: "get_property_string(" + name + ")", Msg: ErrNilClient.Error()}
 	}
-	p := fns.GetPropertyStr(h, name)
+	p := callGetPropertyStr(h, name)
 	if p == nil {
-		return "", &Error{Code: ErrPropertyUnavailable, Op: op, Msg: "property unavailable"}
+		return "", &Error{Code: ErrPropertyUnavailable, Op: "get_property_string(" + name + ")", Msg: "property unavailable"}
 	}
-	defer fns.Free(p)
-	return ffi.GoString(p), nil
+	s := ffi.GoString(p)
+	callFree(p)
+	return s, nil
 }
 
 // GetPropertyFlag reads a boolean property.
@@ -280,6 +304,20 @@ func (c *Client) GetPropertyInt64(name string) (int64, error) {
 	return v, nil
 }
 
+// TryGetPropertyInt64 reads an int64 property without allocating an *Error when
+// the property is unavailable.
+func (c *Client) TryGetPropertyInt64(name string) (int64, bool) {
+	h := c.Handle()
+	if h == 0 {
+		return 0, false
+	}
+	var v int64
+	if callGetProperty(h, name, int32(FormatInt64), unsafe.Pointer(&v)) < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
 // GetPropertyFloat64 reads a float64 property.
 func (c *Client) GetPropertyFloat64(name string) (float64, error) {
 	var v float64
@@ -287,6 +325,20 @@ func (c *Client) GetPropertyFloat64(name string) (float64, error) {
 		return 0, err
 	}
 	return v, nil
+}
+
+// TryGetPropertyFloat64 reads a float64 property without allocating an *Error
+// when the property is unavailable.
+func (c *Client) TryGetPropertyFloat64(name string) (float64, bool) {
+	h := c.Handle()
+	if h == 0 {
+		return 0, false
+	}
+	var v float64
+	if callGetProperty(h, name, int32(FormatDouble), unsafe.Pointer(&v)) < 0 {
+		return 0, false
+	}
+	return v, true
 }
 
 // GetPropertyNode reads a structured property (such as track-list) and decodes
@@ -297,17 +349,74 @@ func (c *Client) GetPropertyNode(name string) (any, error) {
 	if err := c.getProperty(name, FormatNode, unsafe.Pointer(&node)); err != nil {
 		return nil, err
 	}
-	defer fns.FreeNodeContents(&node)
-	return decodeNode(node), nil
+	out := decodeNode(node)
+	callFreeNodeContents(&node)
+	return out, nil
+}
+
+// GetPropertyNodeMapInt64 extracts a single integer/float field from a map
+// property (such as demuxer-cache-state["fw-bytes"]) directly from C memory
+// with zero Go heap allocations.
+func (c *Client) GetPropertyNodeMapInt64(name, key string) (int64, bool, error) {
+	var node Node
+	if err := c.getProperty(name, FormatNode, unsafe.Pointer(&node)); err != nil {
+		return 0, false, err
+	}
+	var val int64
+	var found bool
+	if node.Format == FormatNodeMap {
+		if p := node.Ptr(); p != nil {
+			list := (*NodeList)(p)
+			if list.Num > 0 && list.Values != nil && list.Keys != nil {
+				vals := unsafe.Slice(list.Values, int(list.Num))
+				keys := unsafe.Slice(list.Keys, int(list.Num))
+				for i := range vals {
+					if cStringEquals(keys[i], key) {
+						switch vals[i].Format {
+						case FormatInt64:
+							val, found = vals[i].Int64(), true
+						case FormatDouble:
+							val, found = int64(vals[i].Float64()), true
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	callFreeNodeContents(&node)
+	return val, found, nil
+}
+
+func cStringEquals(cstr *byte, s string) bool {
+	if cstr == nil {
+		return false
+	}
+	p := unsafe.Pointer(cstr)
+	for i := range len(s) {
+		b := *(*byte)(unsafe.Add(p, i))
+		if b != s[i] {
+			return false
+		}
+	}
+	return *(*byte)(unsafe.Add(p, len(s))) == 0
+}
+
+// CStringEquals reports whether the NUL-terminated C string at ptr equals s
+// without allocating a Go string.
+func CStringEquals(ptr *byte, s string) bool {
+	return cStringEquals(ptr, s)
 }
 
 func (c *Client) getProperty(name string, format Format, out unsafe.Pointer) error {
-	op := "get_property(" + name + ")"
-	h, err := c.ptr(op)
-	if err != nil {
-		return err
+	h := c.Handle()
+	if h == 0 {
+		return &Error{Code: ErrUninitialized, Op: "get_property(" + name + ")", Msg: ErrNilClient.Error()}
 	}
-	return checkErr(op, fns.GetProperty(h, name, int32(format), out))
+	if code := callGetProperty(h, name, int32(format), out); code < 0 {
+		return checkErr("get_property("+name+")", code)
+	}
+	return nil
 }
 
 // ObserveProperty requests property change events for name.
@@ -351,7 +460,7 @@ func (c *Client) WaitEvent(timeout float64) *Event {
 // Wakeup interrupts an active WaitEvent call.
 func (c *Client) Wakeup() {
 	if h := c.Handle(); h != 0 {
-		fns.Wakeup(h)
+		callWakeup(h)
 	}
 }
 
@@ -503,7 +612,7 @@ func (r *RenderContext) Update() uint64 {
 	if r == nil || r.handle == 0 {
 		return 0
 	}
-	return fns.RenderContextUpdate(r.handle)
+	return callRenderContextUpdate(r.handle)
 }
 
 // Render renders a frame according to params (terminated by RenderParamInvalid).
@@ -511,9 +620,12 @@ func (r *RenderContext) Render(params []RenderParam) error {
 	if r == nil || r.handle == 0 {
 		return errors.New("mpv: render context closed")
 	}
-	err := checkErr("render_context_render", fns.RenderContextRender(r.handle, &params[0]))
+	code := callRenderContextRender(r.handle, &params[0])
 	runtime.KeepAlive(params)
-	return err
+	if code < 0 {
+		return checkErr("render_context_render", code)
+	}
+	return nil
 }
 
 // ReportSwap notifies libmpv that the rendered frame has been presented.
@@ -521,7 +633,7 @@ func (r *RenderContext) ReportSwap() {
 	if r == nil || r.handle == 0 {
 		return
 	}
-	fns.RenderContextReportSwap(r.handle)
+	callRenderContextReportSwap(r.handle)
 }
 
 // Free releases the render context. Must be called on the OpenGL context thread

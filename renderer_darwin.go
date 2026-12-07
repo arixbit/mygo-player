@@ -5,9 +5,11 @@ package player
 import (
 	"errors"
 	"fmt"
+	"image"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -108,6 +110,25 @@ var darwinGL struct {
 	keyHeight        uintptr
 	keyBytesPerElem  uintptr
 	keyPixelFormat   uintptr
+
+	// Direct symbol addresses for zero-reflect per-frame and screenshot syscalls.
+	symGLFlush            uintptr
+	symGLFinish           uintptr
+	symGLFenceSync        uintptr
+	symGLClientWaitSync   uintptr
+	symGLDeleteSync       uintptr
+	symCFRetain           uintptr
+	symCFRelease          uintptr
+	symIOSurfaceIsInUse   uintptr
+	symIOSurfaceLock      uintptr
+	symIOSurfaceUnlock    uintptr
+	symIOSurfaceBaseAddr  uintptr
+	symIOSurfaceRowBytes  uintptr
+	symIOSurfaceWidth     uintptr
+	symIOSurfaceHeight    uintptr
+	symIOSurfacePixelFmt  uintptr
+	symIOSurfaceIncUse    uintptr
+	symIOSurfaceDecUse    uintptr
 
 	getProcAddrCB uintptr
 }
@@ -231,6 +252,25 @@ func initDarwinGL() error {
 		_ = reg(&darwinGL.glClientWaitSync, gl, "glClientWaitSync")
 		_ = reg(&darwinGL.glDeleteSync, gl, "glDeleteSync")
 
+		// Resolve raw symbol addresses for zero-reflect hot-path syscalls.
+		darwinGL.symGLFlush, _ = sym(gl, "glFlush")
+		darwinGL.symGLFinish, _ = sym(gl, "glFinish")
+		darwinGL.symGLFenceSync, _ = sym(gl, "glFenceSync")
+		darwinGL.symGLClientWaitSync, _ = sym(gl, "glClientWaitSync")
+		darwinGL.symGLDeleteSync, _ = sym(gl, "glDeleteSync")
+		darwinGL.symCFRetain, _ = sym(cf, "CFRetain")
+		darwinGL.symCFRelease, _ = sym(cf, "CFRelease")
+		darwinGL.symIOSurfaceIsInUse, _ = sym(io, "IOSurfaceIsInUse")
+		darwinGL.symIOSurfaceLock, _ = sym(io, "IOSurfaceLock")
+		darwinGL.symIOSurfaceUnlock, _ = sym(io, "IOSurfaceUnlock")
+		darwinGL.symIOSurfaceBaseAddr, _ = sym(io, "IOSurfaceGetBaseAddress")
+		darwinGL.symIOSurfaceRowBytes, _ = sym(io, "IOSurfaceGetBytesPerRow")
+		darwinGL.symIOSurfaceWidth, _ = sym(io, "IOSurfaceGetWidth")
+		darwinGL.symIOSurfaceHeight, _ = sym(io, "IOSurfaceGetHeight")
+		darwinGL.symIOSurfacePixelFmt, _ = sym(io, "IOSurfaceGetPixelFormat")
+		darwinGL.symIOSurfaceIncUse, _ = sym(io, "IOSurfaceIncrementUseCount")
+		darwinGL.symIOSurfaceDecUse, _ = sym(io, "IOSurfaceDecrementUseCount")
+
 		// One permanent callback shared across all mpv render contexts.
 		darwinGL.getProcAddrCB = purego.NewCallback(func(_ uintptr, namePtr uintptr) uintptr {
 			if namePtr == 0 {
@@ -261,6 +301,88 @@ type darwinRenderer struct {
 	tex    *native.Texture
 
 	renderWorker
+
+	lastMu      sync.Mutex
+	lastSurface uintptr // retained IOSurfaceRef of latest completed frame
+	lastW       int
+	lastH       int
+	surfaceDirty atomic.Bool
+}
+
+func (r *darwinRenderer) RequestRedraw() {
+	r.surfaceDirty.Store(true)
+	r.renderWorker.RequestRedraw()
+}
+
+func (r *darwinRenderer) setLastSurface(surf uintptr, w, h int) {
+	if surf != 0 {
+		purego.SyscallN(darwinGL.symCFRetain, surf)
+	}
+	r.lastMu.Lock()
+	old := r.lastSurface
+	r.lastSurface = surf
+	r.lastW = w
+	r.lastH = h
+	r.lastMu.Unlock()
+	if old != 0 {
+		purego.SyscallN(darwinGL.symCFRelease, old)
+	}
+}
+
+// ReadLastSurfaceRGBA reads the latest fence-synced IOSurface directly from
+// unified GPU/CPU memory into a tightly packed RGBA image without invoking
+// libmpv's slow OpenGL glReadPixels screenshot path. Returns (nil, false) if
+// no clean, up-to-date IOSurface is available.
+func (r *darwinRenderer) ReadLastSurfaceRGBA() (*image.RGBA, bool) {
+	if r.surfaceDirty.Load() || r.forceRedraw.Load() {
+		return nil, false
+	}
+	if darwinGL.symIOSurfaceLock == 0 || darwinGL.symIOSurfaceUnlock == 0 ||
+		darwinGL.symIOSurfaceBaseAddr == 0 || darwinGL.symIOSurfaceRowBytes == 0 ||
+		darwinGL.symIOSurfacePixelFmt == 0 || darwinGL.symIOSurfaceIncUse == 0 ||
+		darwinGL.symIOSurfaceDecUse == 0 {
+		return nil, false
+	}
+	target := r.targetSize()
+	r.lastMu.Lock()
+	surf, w, h := r.lastSurface, r.lastW, r.lastH
+	if surf != 0 {
+		purego.SyscallN(darwinGL.symCFRetain, surf)
+		purego.SyscallN(darwinGL.symIOSurfaceIncUse, surf)
+	}
+	r.lastMu.Unlock()
+	if surf == 0 {
+		return nil, false
+	}
+	defer func() {
+		purego.SyscallN(darwinGL.symIOSurfaceDecUse, surf)
+		purego.SyscallN(darwinGL.symCFRelease, surf)
+	}()
+
+	if w <= 0 || h <= 0 || (target.w > 0 && target.h > 0 && (w != target.w || h != target.h)) {
+		return nil, false
+	}
+	fmtCode, _, _ := purego.SyscallN(darwinGL.symIOSurfacePixelFmt, surf)
+	if int32(fmtCode) != kCVPixelFormatTypeBGRA {
+		return nil, false
+	}
+
+	const kIOSurfaceLockReadOnly = 1
+	if code, _, _ := purego.SyscallN(darwinGL.symIOSurfaceLock, surf, kIOSurfaceLockReadOnly, 0); int32(code) != 0 {
+		return nil, false
+	}
+	defer purego.SyscallN(darwinGL.symIOSurfaceUnlock, surf, kIOSurfaceLockReadOnly, 0)
+
+	base, _, _ := purego.SyscallN(darwinGL.symIOSurfaceBaseAddr, surf)
+	stride, _, _ := purego.SyscallN(darwinGL.symIOSurfaceRowBytes, surf)
+	rowBytes := w * 4
+	if base == 0 || int(stride) < rowBytes {
+		return nil, false
+	}
+	src := unsafe.Slice(*(**byte)(unsafe.Pointer(&base)), int(stride)*h)
+	pix := make([]byte, rowBytes*h)
+	swizzleRowsNonOverlapping(pix, src, h, rowBytes, int(stride), true, true)
+	return &image.RGBA{Pix: pix, Stride: rowBytes, Rect: image.Rect(0, 0, w, h)}, true
 }
 
 func newRenderer(client *mpv.Client, _ func()) (*native.Texture, frameRenderer, error) {
@@ -338,9 +460,14 @@ func (r *darwinRenderer) run(ready chan<- error) {
 	pool := newSurfacePool(
 		func(w, h int) (*surfaceSlot, error) { return createSlot(cglCtx, w, h) },
 		destroySlot,
-		func(s *surfaceSlot) bool { return darwinGL.ioSurfaceIsInUse(s.surface) != 0 },
+		func(s *surfaceSlot) bool {
+			r, _, _ := purego.SyscallN(darwinGL.symIOSurfaceIsInUse, s.surface)
+			return uint8(r) != 0
+		},
 	)
 	defer func() {
+		// Release retained screenshot reference BEFORE destroying GL pool & CGL context.
+		r.setLastSurface(0, 0, 0)
 		// Free mpv render context BEFORE destroying GL pool & CGL context.
 		rctx.Free()
 		pool.destroyAll()
@@ -349,13 +476,21 @@ func (r *darwinRenderer) run(ready chan<- error) {
 	rctx.SetUpdateCallback(r.signalWake)
 	ready <- nil
 
+	var fbo mpv.OpenGLFBO
+	var flipY int32
+	renderParams := [3]mpv.RenderParam{
+		{Type: mpv.RenderParamOpenGLFBO, Data: unsafe.Pointer(&fbo)},
+		{Type: mpv.RenderParamFlipY, Data: unsafe.Pointer(&flipY)},
+		{Type: mpv.RenderParamInvalid},
+	}
+
 	r.renderFrames(rctx, func(w, h int, _ bool) bool {
 		slot, err := pool.acquire(w, h, time.Now())
 		if err != nil {
 			return false
 		}
 
-		fbo := mpv.OpenGLFBO{
+		fbo = mpv.OpenGLFBO{
 			FBO:            int32(slot.fbo),
 			W:              int32(w),
 			H:              int32(h),
@@ -364,15 +499,8 @@ func (r *darwinRenderer) run(ready chan<- error) {
 		// Keep FLIP_Y = 0: OpenGL FBO memory row 0 (NDC y = -1) maps directly
 		// to IOSurface/Metal row 0 (top of image), so libmpv's default FBO
 		// orientation is upright when sampled by MyGo's Metal renderer.
-		flipY := int32(0)
-		renderParams := []mpv.RenderParam{
-			{Type: mpv.RenderParamOpenGLFBO, Data: unsafe.Pointer(&fbo)},
-			{Type: mpv.RenderParamFlipY, Data: unsafe.Pointer(&flipY)},
-			{Type: mpv.RenderParamInvalid},
-		}
-		err = rctx.Render(renderParams)
-		runtime.KeepAlive(&fbo)
-		runtime.KeepAlive(&flipY)
+		flipY = 0
+		err = rctx.Render(renderParams[:])
 		if err != nil {
 			return false
 		}
@@ -384,8 +512,10 @@ func (r *darwinRenderer) run(ready chan<- error) {
 		syncRenderedFrame(softwareGL)
 
 		// Present takes ownership of one CF reference to the IOSurfaceRef.
-		darwinGL.cfRetain(slot.surface)
+		purego.SyscallN(darwinGL.symCFRetain, slot.surface)
 		r.tex.Present(slot.surface)
+		r.setLastSurface(slot.surface, w, h)
+		r.surfaceDirty.Store(false)
 		return true
 	}, nil)
 }
@@ -394,19 +524,20 @@ func syncRenderedFrame(softwareGL bool) {
 	// Apple Software OpenGL Renderer reports glClientWaitSync as
 	// GL_ALREADY_SIGNALED without committing its deferred rasterizer buffer
 	// into the IOSurface backing store, so software contexts must glFinish.
-	if !softwareGL && darwinGL.glFenceSync != nil && darwinGL.glClientWaitSync != nil && darwinGL.glDeleteSync != nil {
-		if fence := darwinGL.glFenceSync(glSyncGPUCommandsComplete, 0); fence != 0 {
+	if !softwareGL && darwinGL.symGLFenceSync != 0 && darwinGL.symGLClientWaitSync != 0 && darwinGL.symGLDeleteSync != 0 {
+		fence, _, _ := purego.SyscallN(darwinGL.symGLFenceSync, uintptr(glSyncGPUCommandsComplete), 0)
+		if fence != 0 {
 			// Explicitly flush so CGL always publishes FBO writes to the
 			// IOSurface even when glClientWaitSync returns GL_ALREADY_SIGNALED.
-			darwinGL.glFlush()
-			status := darwinGL.glClientWaitSync(fence, glSyncFlushCommandsBit, fenceWaitTimeoutNS)
-			darwinGL.glDeleteSync(fence)
-			if status == glAlreadySignaled || status == glConditionSatisfied {
+			purego.SyscallN(darwinGL.symGLFlush)
+			status, _, _ := purego.SyscallN(darwinGL.symGLClientWaitSync, fence, uintptr(glSyncFlushCommandsBit), uintptr(fenceWaitTimeoutNS))
+			purego.SyscallN(darwinGL.symGLDeleteSync, fence)
+			if uint32(status) == glAlreadySignaled || uint32(status) == glConditionSatisfied {
 				return
 			}
 		}
 	}
-	darwinGL.glFinish()
+	purego.SyscallN(darwinGL.symGLFinish)
 }
 
 // surfacePool manages IOSurface+FBO slots for darwinRenderer, caching the
