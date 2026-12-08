@@ -17,6 +17,8 @@ on:
         options:
           - all
           - macos
+          - ios
+          - android
           - windows
           - windows-arm64
           - linux
@@ -306,8 +308,84 @@ jobs:
           path: dist/libmpv-linux-${{ matrix.goarch }}.so
           if-no-files-found: error
 
+  build-ios:
+    if: github.event_name == 'push' || inputs.targets == 'all' || inputs.targets == 'ios'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build toolchain
+        run: |
+          brew install cmake meson ninja pkg-config nasm autoconf automake libtool
+          python3 -m pip install --user --break-system-packages jinja2
+
+      - name: Build self-contained LGPL 2.1+ Libmpv.xcframework.zip
+        env:
+          MPV_VERSION: ${{ github.event.inputs.mpv_version || '0.40.0' }}
+          IOS_DEPLOYMENT_TARGET: "16.0"
+        run: |
+          chmod +x scripts/build-libmpv-ios.sh
+          ./scripts/build-libmpv-ios.sh dist/Libmpv-ios-xcframework.zip
+
+      - name: Upload built iOS xcframework artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-ios-xcframework
+          path: dist/Libmpv-ios-xcframework.zip
+          if-no-files-found: error
+
+  build-android:
+    if: github.event_name == 'push' || inputs.targets == 'all' || inputs.targets == 'android'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            goarch: arm64
+          - abi: x86_64
+            goarch: amd64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            curl \
+            git \
+            tar \
+            xz-utils \
+            bzip2 \
+            cmake \
+            meson \
+            ninja-build \
+            pkg-config \
+            nasm \
+            autoconf \
+            automake \
+            libtool \
+            python3-jinja2 \
+            gawk
+
+      - name: Build self-contained LGPL 2.1+ Android libmpv.so (${{ matrix.abi }})
+        env:
+          MPV_VERSION: ${{ github.event.inputs.mpv_version || '0.40.0' }}
+          ANDROID_API: "26"
+        run: |
+          chmod +x scripts/build-libmpv-android.sh
+          ./scripts/build-libmpv-android.sh "${{ matrix.abi }}" "dist/libmpv-android-${{ matrix.goarch }}.so"
+
+      - name: Upload built Android shared library artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-android-${{ matrix.goarch }}
+          path: dist/libmpv-android-${{ matrix.goarch }}.so
+          if-no-files-found: error
+
   publish:
-    needs: [build-macos, build-windows, build-windows-arm64, build-linux]
+    needs: [build-macos, build-windows, build-windows-arm64, build-linux, build-ios, build-android]
     runs-on: ubuntu-latest
     if: >-
       always() &&
@@ -338,10 +416,12 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "url=https://github.com/${{ github.repository }}/releases/download/${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Prepare SHA-256 assets and update mygo-plugin.json
+      - name: Prepare SHA-256 assets and update manifests
         run: |
           ARGS=(
             -manifest mygo-plugin.json
+            -swift-package internal/mobilempv/swift/Package.swift
+            -gradle-file internal/mobilempv/kotlin/build.gradle.kts
             -release "${{ steps.meta.outputs.url }}"
             -out dist/release
           )
@@ -357,6 +437,17 @@ jobs:
               ARGS+=(-file "${asset%%=*}=$path")
             fi
           done
+          if [[ -f "artifacts/Libmpv-ios-xcframework.zip" ]]; then
+            ARGS+=(-ios-xcframework "artifacts/Libmpv-ios-xcframework.zip")
+          fi
+          for asset in \
+            arm64-v8a=libmpv-android-arm64.so \
+            x86_64=libmpv-android-amd64.so; do
+            path="artifacts/${asset#*=}"
+            if [[ -f "$path" ]]; then
+              ARGS+=(-android-file "${asset%%=*}=$path")
+            fi
+          done
           go run ./scripts/update-manifest "${ARGS[@]}"
           cat mygo-plugin.json
 
@@ -369,13 +460,16 @@ jobs:
             gh release create "$TAG" \
               --repo "${{ github.repository }}" \
               --title "$TAG" \
-              --notes "Self-contained macOS, Windows & Linux LGPL-2.1-or-later libmpv dynamic libraries built by GitHub Actions for github.com/arixbit/mygo-player." \
+              --notes "Self-contained macOS, Windows, Linux, iOS & Android LGPL-2.1-or-later libmpv dynamic libraries built by GitHub Actions for github.com/arixbit/mygo-player." \
               --latest=false
           fi
           gh release upload "$TAG" dist/release/* --repo "${{ github.repository }}" --clobber
 
-      - name: Upload updated mygo-plugin.json artifact
+      - name: Upload updated manifest files artifact
         uses: actions/upload-artifact@v4
         with:
           name: mygo-plugin-manifest
-          path: mygo-plugin.json
+          path: |
+            mygo-plugin.json
+            internal/mobilempv/swift/Package.swift
+            internal/mobilempv/kotlin/build.gradle.kts

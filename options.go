@@ -22,6 +22,10 @@ const (
 	HWDecD3D11VACopy HWDecMode = "d3d11va-copy"
 	// HWDecVAAPICopy explicitly requests Linux VA-API hardware decoding with copy-back.
 	HWDecVAAPICopy HWDecMode = "vaapi-copy"
+	// HWDecMediaCodec explicitly requests Android MediaCodec zero-copy hardware decoding.
+	HWDecMediaCodec HWDecMode = "mediacodec"
+	// HWDecMediaCodecCopy requests Android MediaCodec hardware decoding with copy-back.
+	HWDecMediaCodecCopy HWDecMode = "mediacodec-copy"
 	// HWDecNone disables hardware decoding (software decoding only).
 	HWDecNone HWDecMode = "no"
 )
@@ -275,19 +279,19 @@ type OpenOptions struct {
 // Snapshot is an immutable point-in-time summary of player state suitable for
 // reading in UI view functions without taking locks repeatedly.
 type Snapshot struct {
-	State        State
-	Position     time.Duration
-	Duration     time.Duration
-	Volume       float64
-	Muted        bool
-	Speed        float64
-	Paused       bool
-	Buffering    bool
-	EOF          bool
-	VideoWidth   int
-	VideoHeight  int
-	CurrentHWDec string
-	MediaTitle   string
+	State               State
+	Position            time.Duration
+	Duration            time.Duration
+	Volume              float64
+	Muted               bool
+	Speed               float64
+	Paused              bool
+	Buffering           bool
+	EOF                 bool
+	VideoWidth          int
+	VideoHeight         int
+	CurrentHWDec        string
+	MediaTitle          string
 	AudioTrackID        int64
 	SubTrackID          int64
 	SubVisible          bool

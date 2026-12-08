@@ -1,4 +1,4 @@
-//go:build (!darwin || ios) && !windows && (!linux || android)
+//go:build !darwin && !windows && !linux
 
 package player
 
@@ -11,6 +11,8 @@ import (
 
 	"github.com/arixbit/mygo-player/internal/mpv"
 )
+
+func defaultVOOptions() [][2]string { return [][2]string{{"vo", "libmpv"}} }
 
 func defaultHWDec() HWDecMode { return HWDecAutoSafe }
 

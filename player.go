@@ -46,6 +46,10 @@ type surfaceInvalidator interface {
 	MarkSurfaceDirty()
 }
 
+type platformViewProvider interface {
+	PlatformView() ui.PlatformView
+}
+
 func (p *Player) markVisualDirty() {
 	p.visualGen.Add(1)
 	if inv, ok := p.renderer.(surfaceInvalidator); ok {
@@ -242,20 +246,20 @@ func New(opts ...Options) (*Player, error) {
 		subCodepage = "auto"
 	}
 
-	baseOpts := [][2]string{
-		{"vo", "libmpv"},
-		{"vid", "auto"},
-		{"idle", "yes"},
-		{"config", "no"},
-		{"osd-level", "0"},
-		{"input-default-bindings", "no"},
-		{"input-vo-keyboard", "no"},
-		{"sub-auto", "fuzzy"},
-		{"sub-codepage", subCodepage},
-		{"audio-pitch-correction", "yes"},
-		{"hwdec", string(hwdec)},
-		{"volume", strconv.FormatFloat(vol, 'f', 2, 64)},
-	}
+	baseOpts := append([][2]string{}, defaultVOOptions()...)
+	baseOpts = append(baseOpts,
+		[2]string{"vid", "auto"},
+		[2]string{"idle", "yes"},
+		[2]string{"config", "no"},
+		[2]string{"osd-level", "0"},
+		[2]string{"input-default-bindings", "no"},
+		[2]string{"input-vo-keyboard", "no"},
+		[2]string{"sub-auto", "fuzzy"},
+		[2]string{"sub-codepage", subCodepage},
+		[2]string{"audio-pitch-correction", "yes"},
+		[2]string{"hwdec", string(hwdec)},
+		[2]string{"volume", strconv.FormatFloat(vol, 'f', 2, 64)},
+	)
 	if keepOpen {
 		baseOpts = append(baseOpts, [2]string{"keep-open", "yes"})
 	} else {
@@ -396,13 +400,24 @@ func (p *Player) Texture() *native.Texture {
 }
 
 // ImageSource returns the ui.ImageSource for the current video frame
-// (*native.Texture on macOS, *ui.Bitmap on Windows). Call it on the UI thread
-// (typically via View(c, p)).
+// (*native.Texture on macOS/iOS, *ui.Bitmap on Windows/Linux, or nil on
+// platforms that render directly via a native platform view such as Android).
+// Call it on the UI thread (typically via View(c, p)).
 func (p *Player) ImageSource() ui.ImageSource {
 	if p == nil || p.renderer == nil {
 		return nil
 	}
 	return p.renderer.ImageSource()
+}
+
+func (p *Player) platformView() ui.PlatformView {
+	if p == nil || p.renderer == nil {
+		return nil
+	}
+	if pv, ok := p.renderer.(platformViewProvider); ok {
+		return pv.PlatformView()
+	}
+	return nil
 }
 
 // FrameSize returns the pixel dimensions of the most recently rendered video

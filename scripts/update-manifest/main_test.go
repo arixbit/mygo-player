@@ -158,3 +158,86 @@ func TestRunAcceptsMixedCaseManifestKeys(t *testing.T) {
 		t.Fatalf("updated target = %+v, want %+v", files["linux-amd64"], want)
 	}
 }
+
+func TestRunWithMobileUpdatesSwiftAndGradle(t *testing.T) {
+	tmp := t.TempDir()
+	outDir := filepath.Join(tmp, "release")
+	release := "https://github.com/arixbit/mygo-player/releases/download/native-mpv"
+
+	iosZip := filepath.Join(tmp, "Libmpv-ios-xcframework.zip")
+	androidArm := filepath.Join(tmp, "libmpv-android-arm64.so")
+	androidAmd := filepath.Join(tmp, "libmpv-android-amd64.so")
+	for p, data := range map[string]string{
+		iosZip:     "fake-ios-xcframework-zip",
+		androidArm: "fake-android-arm64-so",
+		androidAmd: "fake-android-amd64-so",
+	} {
+		if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	swiftPkg := filepath.Join(tmp, "Package.swift")
+	swiftInitial := `let libmpvXCFrameworkURL = "https://old.invalid/old.zip"
+let libmpvXCFrameworkChecksum = "0000000000000000000000000000000000000000000000000000000000000000"
+`
+	if err := os.WriteFile(swiftPkg, []byte(swiftInitial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	gradleFile := filepath.Join(tmp, "build.gradle.kts")
+	gradleInitial := `val libmpvAndroidAssets: Map<String, Pair<String, String>> = mapOf(
+    "arm64-v8a" to (
+        "https://old.invalid/arm64.so" to
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        ),
+    "x86_64" to (
+        "https://old.invalid/x86_64.so" to
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        ),
+)
+`
+	if err := os.WriteFile(gradleFile, []byte(gradleInitial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := runWithMobile(filepath.Join(tmp, "mygo-plugin.json"), "mpv", release, outDir, nil, mobileOptions{
+		IOSXCFramework:   iosZip,
+		SwiftPackagePath: swiftPkg,
+		AndroidFiles: map[string]string{
+			"arm64-v8a": androidArm,
+			"x86_64":    androidAmd,
+		},
+		GradleFilePath: gradleFile,
+	})
+	if err != nil {
+		t.Fatalf("runWithMobile failed: %v", err)
+	}
+
+	iosSum, _ := sha256File(iosZip)
+	armSum, _ := sha256File(androidArm)
+	amdSum, _ := sha256File(androidAmd)
+
+	swiftOut, _ := os.ReadFile(swiftPkg)
+	wantIOSURL := release + "/Libmpv-ios-" + iosSum[:12] + ".xcframework.zip"
+	if !strings.Contains(string(swiftOut), `let libmpvXCFrameworkURL = "`+wantIOSURL+`"`) ||
+		!strings.Contains(string(swiftOut), `let libmpvXCFrameworkChecksum = "`+iosSum+`"`) {
+		t.Fatalf("Package.swift not updated as expected:\n%s", swiftOut)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, filepath.Base(wantIOSURL))); err != nil {
+		t.Fatalf("missing copied iOS asset: %v", err)
+	}
+
+	gradleOut, _ := os.ReadFile(gradleFile)
+	wantArmURL := release + "/libmpv-android-arm64-" + armSum[:12] + ".so"
+	wantAmdURL := release + "/libmpv-android-amd64-" + amdSum[:12] + ".so"
+	if !strings.Contains(string(gradleOut), wantArmURL) || !strings.Contains(string(gradleOut), armSum) ||
+		!strings.Contains(string(gradleOut), wantAmdURL) || !strings.Contains(string(gradleOut), amdSum) {
+		t.Fatalf("build.gradle.kts not updated as expected:\n%s", gradleOut)
+	}
+	for _, u := range []string{wantArmURL, wantAmdURL} {
+		if _, err := os.Stat(filepath.Join(outDir, filepath.Base(u))); err != nil {
+			t.Fatalf("missing copied Android asset %s: %v", u, err)
+		}
+	}
+}

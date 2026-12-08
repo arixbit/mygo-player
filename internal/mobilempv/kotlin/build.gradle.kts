@@ -1,0 +1,130 @@
+// The Kotlin of the native module mobilempv: an Android library that packages
+// prebuilt LGPL-2.1+ libmpv.so per ABI (with SHA-256 verification and 16 KB
+// page alignment), builds the tiny JNI Surface global-ref bridge, and hosts
+// the zero-copy TextureView video surface.
+import java.io.File
+import java.net.URI
+import java.security.MessageDigest
+
+plugins {
+    id("com.android.library")
+    id("org.jetbrains.kotlin.android")
+}
+
+// Managed by scripts/update-manifest (do not rename this map or its entries).
+val libmpvAndroidAssets: Map<String, Pair<String, String>> = mapOf(
+    "arm64-v8a" to (
+        "https://github.com/arixbit/mygo-player/releases/download/native-mpv/libmpv-android-arm64.so" to
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        ),
+    "x86_64" to (
+        "https://github.com/arixbit/mygo-player/releases/download/native-mpv/libmpv-android-amd64.so" to
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        ),
+)
+
+val generatedJniLibsDir = layout.buildDirectory.dir("generated/libmpvJniLibs")
+
+fun sha256Hex(file: File): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            digest.update(buf, 0, n)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+val prepareLibmpvJniLibs = tasks.register("prepareLibmpvJniLibs") {
+    val outRoot = generatedJniLibsDir.get().asFile
+    outputs.dir(outRoot)
+
+    val requestedAbis = (project.findProperty("mygoAbis") as? String)
+        ?.split(",")
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?.ifEmpty { null }
+        ?: listOf("arm64-v8a")
+    val localOverrideDir = System.getenv("MYGO_NATIVE_MPV_ANDROID_DIR")?.trim().orEmpty()
+
+    doLast {
+        for (abi in requestedAbis) {
+            val dstDir = File(outRoot, abi)
+            dstDir.mkdirs()
+            val dst = File(dstDir, "libmpv.so")
+
+            if (localOverrideDir.isNotEmpty()) {
+                val localFile = File(File(localOverrideDir, abi), "libmpv.so")
+                if (!localFile.isFile) {
+                    throw GradleException(
+                        "mobilempv: MYGO_NATIVE_MPV_ANDROID_DIR is set but missing ${localFile.absolutePath}"
+                    )
+                }
+                localFile.copyTo(dst, overwrite = true)
+                continue
+            }
+
+            val asset = libmpvAndroidAssets[abi]
+                ?: throw GradleException(
+                    "mobilempv: unsupported Android ABI '$abi' (supported: ${libmpvAndroidAssets.keys.joinToString(", ")}; " +
+                        "or set MYGO_NATIVE_MPV_ANDROID_DIR)"
+                )
+            val (url, expectedSha) = asset
+            if (expectedSha.all { it == '0' }) {
+                throw GradleException(
+                    "mobilempv: prebuilt Android libmpv.so for '$abi' is not published yet; " +
+                        "run scripts/build-libmpv-android.sh and set MYGO_NATIVE_MPV_ANDROID_DIR, or publish via CI"
+                )
+            }
+
+            val cacheDir = File(File(System.getProperty("user.home"), ".cache/mygo/natives"), expectedSha)
+            cacheDir.mkdirs()
+            val cached = File(cacheDir, "libmpv.so")
+            if (!cached.isFile || sha256Hex(cached) != expectedSha) {
+                val tmp = File(cacheDir, "libmpv.so.tmp")
+                URI(url).toURL().openStream().use { input ->
+                    tmp.outputStream().use { output -> input.copyTo(output) }
+                }
+                val actualSha = sha256Hex(tmp)
+                if (actualSha != expectedSha) {
+                    tmp.delete()
+                    throw GradleException(
+                        "mobilempv: SHA-256 mismatch for $url (expected $expectedSha, got $actualSha)"
+                    )
+                }
+                if (cached.exists()) cached.delete()
+                if (!tmp.renameTo(cached)) {
+                    tmp.copyTo(cached, overwrite = true)
+                    tmp.delete()
+                }
+            }
+            cached.copyTo(dst, overwrite = true)
+        }
+    }
+}
+
+android {
+    namespace = "com.github.arixbit.mygo_player.internal.mobilempv"
+
+    sourceSets {
+        getByName("main") {
+            jniLibs.srcDir(generatedJniLibsDir)
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/c/CMakeLists.txt")
+        }
+    }
+}
+
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(prepareLibmpvJniLibs)
+}
+
+dependencies {
+}

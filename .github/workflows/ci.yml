@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev/mobile-libmpv]
   pull_request:
 
 jobs:
@@ -20,8 +20,13 @@ jobs:
         run: |
           bash -n scripts/build-libmpv-common.sh
           bash -n scripts/build-libmpv-macos.sh
+          bash -n scripts/build-libmpv-ios.sh
+          bash -n scripts/build-libmpv-android.sh
           bash -n scripts/build-libmpv-windows.sh
           bash -n scripts/build-libmpv-linux.sh
+
+      - name: Verify mobilempv native module glue is up to date
+        run: go run github.com/egoist/mygo/cmd/mygo@v0.11.1 native check ./internal/mobilempv
 
       - name: Vet and build (zero cgo)
         env:
@@ -51,6 +56,16 @@ jobs:
           GOOS=windows GOARCH=arm64 go build ./...
           GOOS=js GOARCH=wasm go vet ./...
           GOOS=js GOARCH=wasm go build ./...
+
+      - name: Verify iOS cross-compilation (Xcode iOS Simulator SDK)
+        run: |
+          SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          CC_BIN="$(xcrun --sdk iphonesimulator --find clang)"
+          CGO_ENABLED=1 GOOS=ios GOARCH=arm64 \
+            CC="$CC_BIN" \
+            CGO_CFLAGS="-isysroot $SDK -mios-simulator-version-min=16.0 -arch arm64" \
+            CGO_LDFLAGS="-isysroot $SDK -mios-simulator-version-min=16.0 -arch arm64" \
+            go build . ./internal/mpv ./internal/mobilempv
 
       - name: Verify WASM unsupported runtime behavior
         env:
@@ -86,6 +101,16 @@ jobs:
           CGO_ENABLED: "0"
           MYGO_REQUIRE_LIBMPV: "1"
         run: go test -v ./...
+
+      - name: Verify Android cross-compilation (Android NDK)
+        run: |
+          NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [[ -z "$NDK" && -n "${ANDROID_HOME:-}" && -d "$ANDROID_HOME/ndk" ]]; then
+            NDK="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          CC_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC="$CC_BIN" \
+            go build . ./internal/mpv ./internal/mobilempv
 
   test-windows:
     strategy:

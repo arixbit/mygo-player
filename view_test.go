@@ -325,3 +325,37 @@ func TestViewIdleAndClosedPlayerNoPanic(t *testing.T) {
 		}
 	})
 }
+
+type stubPlatformView struct{ handle uintptr }
+
+func (v stubPlatformView) NativeView() uintptr { return v.handle }
+
+type stubPlatformRenderer struct {
+	stubRenderer
+	pv ui.PlatformView
+}
+
+func (s *stubPlatformRenderer) PlatformView() ui.PlatformView { return s.pv }
+
+func TestViewPlatformViewBranch(t *testing.T) {
+	stub := &stubPlatformRenderer{pv: stubPlatformView{handle: 0x1234}}
+	p := &Player{
+		renderer: stub,
+		snap:     Snapshot{State: StatePlaying},
+	}
+
+	tt := ui.NewTester(func(c *ui.Context) {
+		View(c, p).Fill()
+	}, 160, 90)
+	tt.Frame()
+
+	// Platform-view-backed renderers (Android zero-copy TextureView) bind the
+	// invalidate hook and render via ui.NativeView rather than ui.Image.
+	if _, _, calls := stub.lastViewport(); calls != 0 {
+		t.Fatalf("platform view renderer should not call SetViewportSize via ui.Image Draw, got %d calls", calls)
+	}
+	p.notifyFrame()
+	if !tt.FramePending() {
+		t.Fatal("notifyFrame() did not trigger window Invalidate for platform view renderer")
+	}
+}

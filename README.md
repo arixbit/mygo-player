@@ -4,7 +4,7 @@ English | [中文文档](README_ZH.md)
 
 [![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/plugins)
 
-A native desktop video player plugin for [MyGo](https://github.com/egoist/mygo), powered by libmpv with zero cgo. Use it for MKV and other media formats, multiple audio and subtitle tracks, or streams that need authentication. MyGo's built-in `ui/video` is suitable for simple clips and web playback.
+A native video player plugin for [MyGo](https://github.com/egoist/mygo), powered by libmpv (zero cgo on desktops; zero-copy hardware rendering on macOS, iOS, and Android). Use it for MKV and other media formats, multiple audio and subtitle tracks, or streams that need authentication. MyGo's built-in `ui/video` is suitable for simple clips and web playback.
 
 ![Example player with subtitles and an audio track menu over a 4K video](docs/screenshot.webp)
 
@@ -12,7 +12,7 @@ Sample footage: *Big Buck Bunny* (© 2008 Blender Foundation, CC-BY 3.0).
 
 ## Install and run
 
-Use the Go and MyGo versions in [go.mod](go.mod). Prebuilt libmpv is available for macOS, Windows, and Linux on amd64 and arm64. `mygo dev` and `mygo build` discover it through [mygo-plugin.json](mygo-plugin.json). Packages that import this plugin can also build for `js/wasm`, where `player.New` returns `errors.ErrUnsupported`.
+Use the Go and MyGo versions in [go.mod](go.mod). Prebuilt LGPL libmpv is supported for macOS, Windows, Linux (amd64/arm64), iOS (arm64 / simulator), and Android (arm64-v8a / x86_64). `mygo dev` and `mygo build` discover desktop libraries through [mygo-plugin.json](mygo-plugin.json) and bundle mobile libraries via the `internal/mobilempv` native module (`VideoToolbox` + zero-copy `IOSurface` Metal texture on iOS; `MediaCodec` + zero-copy OpenGL ES `TextureView` on Android). Packages that import this plugin can also build for `js/wasm`, where `player.New` returns `errors.ErrUnsupported`.
 
 ```bash
 go get github.com/arixbit/mygo-player
@@ -77,7 +77,7 @@ err := p.Open("https://media.example.com/episode.mkv", player.OpenOptions{
 
 ## Use your own libmpv
 
-Set `MYGO_NATIVE_MPV` to the absolute path of your shared library. Build scripts are available for [macOS](scripts/build-libmpv-macos.sh), [Windows](scripts/build-libmpv-windows.sh), and [Linux](scripts/build-libmpv-linux.sh).
+Set `MYGO_NATIVE_MPV` to the absolute path of your shared library on desktop (or `MYGO_NATIVE_MPV_IOS_XCFRAMEWORK` / `MYGO_NATIVE_MPV_ANDROID_DIR` when building mobile apps locally). Build scripts are available for [macOS](scripts/build-libmpv-macos.sh), [iOS](scripts/build-libmpv-ios.sh), [Android](scripts/build-libmpv-android.sh), [Windows](scripts/build-libmpv-windows.sh), and [Linux](scripts/build-libmpv-linux.sh).
 
 ## License
 

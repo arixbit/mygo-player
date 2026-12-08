@@ -4,7 +4,7 @@
 
 [![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/plugins)
 
-面向 [MyGo](https://github.com/egoist/mygo) 的桌面原生视频播放器插件，使用 libmpv，Go 端零 cgo。适合播放 MKV 等媒体、切换多音轨与字幕、访问需要鉴权的流媒体。简单短片和网页播放可使用 MyGo 内置的 `ui/video`。
+面向 [MyGo](https://github.com/egoist/mygo) 的跨端原生视频播放器插件，使用 libmpv（桌面端零 cgo；macOS / iOS / Android 均采用零拷贝硬件渲染）。适合播放 MKV 等媒体、切换多音轨与 ASS/SRT 字幕、访问需要鉴权的流媒体。简单短片和网页播放可使用 MyGo 内置的 `ui/video`。
 
 ![示例播放器在 4K 视频上叠加字幕和音轨菜单](docs/screenshot.webp)
 
@@ -12,7 +12,7 @@
 
 ## 安装和运行
 
-Go 和 MyGo 版本见 [go.mod](go.mod)。macOS、Windows 和 Linux 的 amd64、arm64 均提供预构建 libmpv。`mygo dev` 和 `mygo build` 通过 [mygo-plugin.json](mygo-plugin.json) 发现动态库。导入插件的应用也可构建为 `js/wasm`，该平台的 `player.New` 返回 `errors.ErrUnsupported`。
+Go 和 MyGo 版本见 [go.mod](go.mod)。支持 macOS、Windows、Linux（amd64/arm64）以及 iOS（arm64 / 模拟器，VideoToolbox + IOSurface Metal 零拷贝）和 Android（arm64-v8a / x86_64，MediaCodec + OpenGL ES TextureView 零拷贝）。`mygo dev` 和 `mygo build` 在桌面端通过 [mygo-plugin.json](mygo-plugin.json) 发现动态库，在移动端通过 `internal/mobilempv` 原生模块自动打包。导入插件的应用也可构建为 `js/wasm`，该平台的 `player.New` 返回 `errors.ErrUnsupported`。
 
 ```bash
 go get github.com/arixbit/mygo-player
@@ -39,7 +39,7 @@ err := p.Open("https://media.example.com/episode.mkv", player.OpenOptions{
 
 ## 使用自己的 libmpv
 
-将 `MYGO_NATIVE_MPV` 设为动态库的绝对路径。可使用对应的构建脚本生成动态库：[macOS](scripts/build-libmpv-macos.sh)、[Windows](scripts/build-libmpv-windows.sh)、[Linux](scripts/build-libmpv-linux.sh)。
+桌面端可将 `MYGO_NATIVE_MPV` 设为动态库的绝对路径；移动端本地调试可分别设置 `MYGO_NATIVE_MPV_IOS_XCFRAMEWORK`（本地 `.xcframework` 路径）或 `MYGO_NATIVE_MPV_ANDROID_DIR`（含 `<abi>/libmpv.so` 的目录）。可使用对应的构建脚本生成严格 LGPL 2.1+ 动态库：[macOS](scripts/build-libmpv-macos.sh)、[iOS](scripts/build-libmpv-ios.sh)、[Android](scripts/build-libmpv-android.sh)、[Windows](scripts/build-libmpv-windows.sh)、[Linux](scripts/build-libmpv-linux.sh)。
 
 ## 许可证
 

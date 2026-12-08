@@ -10,6 +10,8 @@ import (
 	"github.com/arixbit/mygo-player/internal/mpv"
 )
 
+func defaultVOOptions() [][2]string { return [][2]string{{"vo", "libmpv"}} }
+
 func defaultHWDec() HWDecMode { return HWDecAutoCopy }
 
 func defaultAudioOutput() string {

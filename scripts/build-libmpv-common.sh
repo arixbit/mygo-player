@@ -1,6 +1,10 @@
 # Shared LGPL libmpv dependency recipes. The platform entry points set their
 # compiler environment and own the platform-specific mpv build and checks.
 
+# Default empty arrays so scripts using `set -u` never fail on desktop hosts.
+declare -p AUTOTOOLS_HOST_ARGS >/dev/null 2>&1 || AUTOTOOLS_HOST_ARGS=()
+declare -p FFMPEG_CROSS_ARGS >/dev/null 2>&1 || FFMPEG_CROSS_ARGS=()
+
 # Pinned upstream release versions (strictly LGPL-2.1+ / permissive).
 ZLIB_VER="1.3.1"
 FRIBIDI_VER="1.0.16"
@@ -14,6 +18,9 @@ UCHARDET_VER="0.0.8"
 ZIMG_VER="3.0.6"
 LIBPLACEBO_VER="v7.349.0"
 FFMPEG_VER="7.1.1"
+GMP_VER="6.3.0"
+NETTLE_VER="3.10.1"
+GNUTLS_VER="3.8.9"
 MPV_VER="${MPV_VERSION:-0.40.0}"
 
 fetch_tar() {
@@ -23,7 +30,7 @@ fetch_tar() {
   fi
   mkdir -p "$dest"
   echo "==> Downloading $url"
-  if [[ "$LIBMPV_PLATFORM" == macos ]]; then
+  if [[ "$LIBMPV_PLATFORM" == macos || "$LIBMPV_PLATFORM" == ios ]]; then
     curl -fL --retry 3 --retry-delay 2 "$url" | tar -x --strip-components=1 -C "$dest"
   else
     local archive="$LIBMPV_ARCHIVE_DIR/$(basename "$url")"
@@ -40,7 +47,12 @@ install_static_meson() {
   if [[ "$LIBMPV_PLATFORM" == windows ]]; then
     src="$(cygpath -m "$src")"
   fi
+  local cross_args=()
+  if [[ -n "${MESON_CROSS_FILE:-}" ]]; then
+    cross_args+=(--cross-file "$MESON_CROSS_FILE")
+  fi
   meson setup "$build" "$src" \
+    "${cross_args[@]}" \
     --prefix="$MESON_PREFIX" --libdir=lib --buildtype=release --default-library=static "$@"
   ninja -C "$build" -j"$JOBS" install
 }
@@ -51,7 +63,7 @@ install_static_autotools() {
   (
     cd "$SRC_DIR/$name"
     set -- --prefix="$PREFIX" --enable-static --disable-shared "$@"
-    if [[ "$LIBMPV_PLATFORM" == windows ]]; then
+    if [[ "${#AUTOTOOLS_HOST_ARGS[@]}" -gt 0 ]]; then
       set -- "${AUTOTOOLS_HOST_ARGS[@]}" "$@"
     fi
     ./configure "$@"
@@ -65,7 +77,7 @@ install_static_autotools() {
 build_common_libraries() {
   local freetype_zlib=external placebo_opengl=enabled
   case "$LIBMPV_PLATFORM" in
-    macos) freetype_zlib=system ;;
+    macos|ios|android) freetype_zlib=system ;;
     linux) placebo_opengl=disabled ;;
   esac
 
@@ -83,8 +95,8 @@ build_common_libraries() {
     -Dharfbuzz=disabled -Dpng=disabled -Dbrotli=disabled -Dbzip2=disabled -Dzlib="$freetype_zlib" -Dtests=disabled
 
   case "$LIBMPV_PLATFORM" in
-    macos) set -- -Dcoretext=enabled ;;
-    linux) set -- ;;
+    macos|ios) set -- -Dcoretext=enabled ;;
+    linux|android) set -- ;;
     windows) set -- -Dgdi=enabled -Ddirectwrite=enabled ;;
   esac
   fetch_tar "https://github.com/harfbuzz/harfbuzz/releases/download/${HARFBUZZ_VER}/harfbuzz-${HARFBUZZ_VER}.tar.xz" "$SRC_DIR/harfbuzz"
@@ -97,8 +109,9 @@ build_common_libraries() {
 
   # Use each platform's system font discovery backend.
   case "$LIBMPV_PLATFORM" in
-    macos) set -- --enable-coretext --disable-fontconfig ;;
+    macos|ios) set -- --enable-coretext --disable-fontconfig ;;
     linux) set -- --enable-fontconfig ;;
+    android) set -- --disable-fontconfig --disable-coretext --disable-directwrite ;;
     windows) set -- --enable-directwrite --disable-fontconfig ;;
   esac
   fetch_tar "https://github.com/libass/libass/releases/download/${LIBASS_VER}/libass-${LIBASS_VER}.tar.xz" "$SRC_DIR/libass"
@@ -135,13 +148,26 @@ build_common_libraries() {
       -DCMAKE_OSX_ARCHITECTURES="$ARCH"
       -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_MIN"
     )
+  elif [[ "$LIBMPV_PLATFORM" == ios ]]; then
+    cmake_args+=(
+      -DCMAKE_SYSTEM_NAME=iOS
+      -DCMAKE_OSX_SYSROOT="$SDK_PATH"
+      -DCMAKE_OSX_ARCHITECTURES="$ARCH"
+      -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN"
+    )
+  elif [[ "$LIBMPV_PLATFORM" == android ]]; then
+    cmake_args+=(
+      -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+      -DANDROID_ABI="$ANDROID_ABI"
+      -DANDROID_PLATFORM="android-$ANDROID_API"
+    )
   elif [[ "$LIBMPV_PLATFORM" == windows ]]; then
     uchardet_src="$(cygpath -m "$uchardet_src")"
   fi
   cmake -S "$uchardet_src" -B "$uchardet_build" "${cmake_args[@]}"
   cmake --build "$uchardet_build" -j"$JOBS"
   cmake --install "$uchardet_build"
-  if [[ "$LIBMPV_PLATFORM" == macos && -f "$PREFIX/lib/pkgconfig/uchardet.pc" ]]; then
+  if [[ ("$LIBMPV_PLATFORM" == macos || "$LIBMPV_PLATFORM" == ios || "$LIBMPV_PLATFORM" == android) && -f "$PREFIX/lib/pkgconfig/uchardet.pc" ]]; then
     awk '{gsub(/-lstdc\+\+/, "-lc++"); print}' "$PREFIX/lib/pkgconfig/uchardet.pc" > "$PREFIX/lib/pkgconfig/uchardet.pc.tmp"
     mv "$PREFIX/lib/pkgconfig/uchardet.pc.tmp" "$PREFIX/lib/pkgconfig/uchardet.pc"
   elif [[ "$LIBMPV_PLATFORM" == windows ]]; then
@@ -168,6 +194,8 @@ build_common_libraries() {
   if [[ "$LIBMPV_PLATFORM" == macos ]]; then
     zimg_stl="-lc++"
     zimg_extra+=(--host="${FFMPEG_ARCH/arm64/aarch64}-apple-darwin")
+  elif [[ "$LIBMPV_PLATFORM" == ios || "$LIBMPV_PLATFORM" == android ]]; then
+    zimg_stl="-lc++"
   elif [[ "$LIBMPV_PLATFORM" == windows && "$ARCH" == "aarch64" ]]; then
     zimg_stl="-lc++"
   fi
@@ -196,6 +224,9 @@ build_ffmpeg() (
   if [[ "$LIBMPV_PLATFORM" == windows ]]; then
     compiler+=(--as="$CC" --ar="$AR" --ranlib="$RANLIB" --nm="$NM" --strip="$STRIP")
     threads=(--enable-w32threads --disable-pthreads)
+  fi
+  if [[ "${#FFMPEG_CROSS_ARGS[@]}" -gt 0 ]]; then
+    compiler+=("${FFMPEG_CROSS_ARGS[@]}")
   fi
   fetch_tar "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VER}.tar.xz" "$SRC_DIR/ffmpeg"
   mkdir -p "$BUILD_DIR/ffmpeg"
