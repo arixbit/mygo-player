@@ -116,6 +116,9 @@ ar = '$ar_bin'
 strip = '$strip_bin'
 pkg-config = 'pkg-config'
 
+[properties]
+needs_exe_wrapper = true
+
 [built-in options]
 c_args = ['-O2', '-fPIC', '-I$prefix/include']
 cpp_args = ['-O2', '-fPIC', '-I$prefix/include']
@@ -169,6 +172,10 @@ EOF
       --enable-videotoolbox --enable-audiotoolbox --enable-securetransport
 
     fetch_mpv_source
+    # mpv's Darwin SDK probe otherwise passes the macOS sysroot to the linker.
+    export MACOS_SDK="$sdk_path"
+    MACOS_SDK_VERSION="$(xcrun --sdk "$sdk" --show-sdk-version)"
+    export MACOS_SDK_VERSION
     meson setup "$build_dir/mpv" "$SRC_DIR/mpv" \
       --cross-file "$mpv_cross_file" \
       --prefix="$prefix" --libdir=lib --buildtype=release \
@@ -177,9 +184,10 @@ EOF
       -Dgl=enabled \
       -Dios-gl=enabled \
       -Dplain-gl=enabled \
-      -Dvideotoolbox-gl=enabled \
+      -Dvideotoolbox-gl=disabled \
       -Dvideotoolbox-pl=disabled \
       -Daudiounit=enabled \
+      -Davfoundation=disabled \
       -Dcoreaudio=disabled \
       -Dcocoa=disabled \
       -Dswift-build=disabled \

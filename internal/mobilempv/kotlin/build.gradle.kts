@@ -4,6 +4,8 @@
 // the zero-copy TextureView video surface.
 import java.io.File
 import java.net.URI
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 plugins {
@@ -50,6 +52,14 @@ val prepareLibmpvJniLibs = tasks.register("prepareLibmpvJniLibs") {
         ?: listOf("arm64-v8a")
     val localOverrideDir = System.getenv("MYGO_NATIVE_MPV_ANDROID_DIR")?.trim().orEmpty()
 
+    inputs.property("abis", requestedAbis)
+    inputs.property("localOverrideDir", localOverrideDir)
+    if (localOverrideDir.isEmpty()) {
+        inputs.property("assets", requestedAbis.map { libmpvAndroidAssets[it].toString() })
+    } else {
+        inputs.files(requestedAbis.map { File(File(localOverrideDir, it), "libmpv.so") })
+    }
+
     doLast {
         for (abi in requestedAbis) {
             val dstDir = File(outRoot, abi)
@@ -84,24 +94,26 @@ val prepareLibmpvJniLibs = tasks.register("prepareLibmpvJniLibs") {
             cacheDir.mkdirs()
             val cached = File(cacheDir, "libmpv.so")
             if (!cached.isFile || sha256Hex(cached) != expectedSha) {
-                val tmp = File(cacheDir, "libmpv.so.tmp")
-                URI(url).toURL().openStream().use { input ->
-                    tmp.outputStream().use { output -> input.copyTo(output) }
-                }
-                val actualSha = sha256Hex(tmp)
-                if (actualSha != expectedSha) {
-                    tmp.delete()
-                    throw GradleException(
-                        "mobilempv: SHA-256 mismatch for $url (expected $expectedSha, got $actualSha)"
-                    )
-                }
-                if (cached.exists()) cached.delete()
-                if (!tmp.renameTo(cached)) {
-                    tmp.copyTo(cached, overwrite = true)
+                val tmp = File.createTempFile("libmpv-", ".so", cacheDir)
+                try {
+                    URI(url).toURL().openStream().use { input ->
+                        tmp.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    val actualSha = sha256Hex(tmp)
+                    if (actualSha != expectedSha) {
+                        throw GradleException(
+                            "mobilempv: SHA-256 mismatch for $url (expected $expectedSha, got $actualSha)"
+                        )
+                    }
+                    Files.move(tmp.toPath(), cached.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                } finally {
                     tmp.delete()
                 }
             }
             cached.copyTo(dst, overwrite = true)
+        }
+        outRoot.listFiles()?.filter { it.name !in requestedAbis }?.forEach {
+            if (!it.deleteRecursively()) throw GradleException("mobilempv: cannot remove stale JNI output $it")
         }
     }
 }

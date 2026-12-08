@@ -47,12 +47,10 @@ install_static_meson() {
   if [[ "$LIBMPV_PLATFORM" == windows ]]; then
     src="$(cygpath -m "$src")"
   fi
-  local cross_args=()
   if [[ -n "${MESON_CROSS_FILE:-}" ]]; then
-    cross_args+=(--cross-file "$MESON_CROSS_FILE")
+    set -- --cross-file "$MESON_CROSS_FILE" "$@"
   fi
   meson setup "$build" "$src" \
-    "${cross_args[@]}" \
     --prefix="$MESON_PREFIX" --libdir=lib --buildtype=release --default-library=static "$@"
   ninja -C "$build" -j"$JOBS" install
 }
@@ -111,7 +109,7 @@ build_common_libraries() {
   case "$LIBMPV_PLATFORM" in
     macos|ios) set -- --enable-coretext --disable-fontconfig ;;
     linux) set -- --enable-fontconfig ;;
-    android) set -- --disable-fontconfig --disable-coretext --disable-directwrite ;;
+    android) set -- --disable-fontconfig --disable-coretext --disable-directwrite --disable-require-system-font-provider ;;
     windows) set -- --enable-directwrite --disable-fontconfig ;;
   esac
   fetch_tar "https://github.com/libass/libass/releases/download/${LIBASS_VER}/libass-${LIBASS_VER}.tar.xz" "$SRC_DIR/libass"
@@ -190,16 +188,16 @@ build_common_libraries() {
     ./autogen.sh
   )
   local zimg_stl="-lstdc++"
-  local zimg_extra=()
+  set --
   if [[ "$LIBMPV_PLATFORM" == macos ]]; then
     zimg_stl="-lc++"
-    zimg_extra+=(--host="${FFMPEG_ARCH/arm64/aarch64}-apple-darwin")
+    set -- --host="${FFMPEG_ARCH/arm64/aarch64}-apple-darwin"
   elif [[ "$LIBMPV_PLATFORM" == ios || "$LIBMPV_PLATFORM" == android ]]; then
     zimg_stl="-lc++"
   elif [[ "$LIBMPV_PLATFORM" == windows && "$ARCH" == "aarch64" ]]; then
     zimg_stl="-lc++"
   fi
-  install_static_autotools zimg "${zimg_extra[@]}" \
+  install_static_autotools zimg "$@" \
     --disable-testapp --disable-example --disable-unit-test STL_LIBS="$zimg_stl"
   pkg-config --static --cflags --libs zimg
 

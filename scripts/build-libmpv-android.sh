@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds a self-contained, strictly LGPL-2.1-or-later libmpv.so for Android
 # (arm64-v8a or x86_64) with 16 KB ELF page alignment, MediaCodec JNI hardware
-# decoding, OpenGL ES / EGL Android zero-copy output, AAudio + OpenSL ES audio,
+# decoding, OpenGL ES / EGL Android zero-copy output, OpenSL ES audio,
 # and GnuTLS HTTPS support using Android's system CA trust store.
 #
 # Usage:
@@ -9,13 +9,13 @@
 #
 # Environment variables:
 #   ANDROID_NDK_HOME  Path to Android NDK (falls back to ANDROID_NDK_ROOT or $ANDROID_HOME/ndk/*)
-#   ANDROID_API       Minimum Android API level (default: 26 for AAudio + MediaCodec + GLES3)
+#   ANDROID_API       Minimum Android API level (default: 26)
 #   MPV_VERSION       Upstream mpv version without leading v (default: 0.40.0)
 #
 # License guarantee:
 #   - FFmpeg is configured WITHOUT --enable-gpl, --enable-version3, or --enable-nonfree.
 #   - mpv is configured with -Dgpl=false.
-#   - Static C++ runtime (-static-libstdc++) prevents libc++_shared.so dependency.
+#   - The NDK static C++ runtime avoids a libc++_shared.so dependency.
 #   - Final verification asserts 16 KB PT_LOAD alignment, Android-system-only DT_NEEDED,
 #     and exported mpv_* + av_jni_set_java_vm symbols.
 set -euo pipefail
@@ -217,11 +217,10 @@ meson setup "$BUILD_DIR/mpv" "$SRC_DIR/mpv" \
   --default-library=shared \
   "${MPV_BASE_OPTIONS[@]}" \
   -Dgl=enabled \
-  -Degl=enabled \
+  -Degl=disabled \
   -Degl-android=enabled \
   -Dplain-gl=enabled \
   -Dandroid-media-ndk=enabled \
-  -Daaudio=enabled \
   -Dopensles=enabled \
   -Dalsa=disabled \
   -Dpulse=disabled \
@@ -265,7 +264,7 @@ meson setup "$BUILD_DIR/mpv" "$SRC_DIR/mpv" \
   -Dlibavdevice=disabled \
   "${MPV_DISABLED_FEATURES[@]}" \
   "${MPV_DOC_OPTIONS[@]}" \
-  -Dc_link_args="['-Wl,-z,max-page-size=16384','-static-libstdc++','-Wl,--gc-sections','-Wl,--undefined=av_jni_set_java_vm','-Wl,--export-dynamic-symbol=av_jni_set_java_vm','-landroid','-lEGL','-lGLESv2','-lGLESv3','-lOpenSLES','-laaudio','-lmediandk','-llog','-lz','-lm','-ldl']"
+  -Dc_link_args="['-L$PREFIX/lib','-Wl,-z,max-page-size=16384','-lc++_static','-lc++abi','-Wl,--gc-sections','-Wl,--undefined=av_jni_set_java_vm','-Wl,--export-dynamic-symbol=av_jni_set_java_vm','-landroid','-lEGL','-lGLESv2','-lGLESv3','-lOpenSLES','-lmediandk','-llog','-lz','-lm','-ldl']"
 ninja -C "$BUILD_DIR/mpv" -j"$JOBS" install
 
 BUILT_SO="$(find "$PREFIX/lib" -maxdepth 1 -name 'libmpv.so*' -type f | head -n 1)"
