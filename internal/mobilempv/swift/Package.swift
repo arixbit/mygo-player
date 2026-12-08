@@ -8,8 +8,8 @@ import PackageDescription
 let env = ProcessInfo.processInfo.environment
 
 // Managed by scripts/update-manifest (do not rename these constants).
-let libmpvXCFrameworkURL = "https://github.com/arixbit/mygo-player/releases/download/native-mpv/Libmpv-ios-xcframework.zip"
-let libmpvXCFrameworkChecksum = "0000000000000000000000000000000000000000000000000000000000000000"
+let libmpvXCFrameworkURL = "https://github.com/arixbit/mygo-player/releases/download/native-mpv/Libmpv-ios-53f3c5646e1d.xcframework.zip"
+let libmpvXCFrameworkChecksum = "53f3c5646e1d415b8c1862523c5af4d9c51823954037a0477108b1599c8c2060"
 
 let libmpvTarget: Target
 if let localPath = env["MYGO_NATIVE_MPV_IOS_XCFRAMEWORK"], !localPath.isEmpty {
