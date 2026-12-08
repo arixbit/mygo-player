@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds a self-contained, strictly LGPL-2.1-or-later libmpv.so for Android
+# Builds a self-contained libmpv.so for Android build verification
 # (arm64-v8a or x86_64) with 16 KB ELF page alignment, MediaCodec JNI hardware
 # decoding, OpenGL ES / EGL Android zero-copy output, OpenSL ES audio,
 # and GnuTLS HTTPS support using Android's system CA trust store.
@@ -12,9 +12,11 @@
 #   ANDROID_API       Minimum Android API level (default: 26)
 #   MPV_VERSION       Upstream mpv version without leading v (default: 0.40.0)
 #
-# License guarantee:
+# Build constraints:
 #   - FFmpeg is configured WITHOUT --enable-gpl, --enable-version3, or --enable-nonfree.
 #   - mpv is configured with -Dgpl=false.
+#   - Static GMP and Nettle use LGPLv3-or-later or GPLv2-or-later. Keep this
+#     artifact out of the repository's LGPL-2.1-or-later release.
 #   - The NDK static C++ runtime avoids a libc++_shared.so dependency.
 #   - Final verification asserts 16 KB PT_LOAD alignment, Android-system-only DT_NEEDED,
 #     and exported mpv_* + av_jni_set_java_vm symbols.
@@ -167,7 +169,7 @@ chmod +x "$WORK_DIR/bin/pkg-config-static"
 MPV_CROSS_FILE="$BUILD_DIR/mpv-android-cross.ini"
 sed "s|pkg-config = 'pkg-config'|pkg-config = '$WORK_DIR/bin/pkg-config-static'|" "$MESON_CROSS_FILE" > "$MPV_CROSS_FILE"
 
-echo "==> Building strictly LGPL 2.1+ self-contained libmpv $MPV_VER for Android/$ANDROID_ABI (API $ANDROID_API)"
+echo "==> Building verification-only libmpv $MPV_VER for Android/$ANDROID_ABI (API $ANDROID_API)"
 echo "    NDK:      $ANDROID_NDK_HOME"
 echo "    Work dir: $WORK_DIR"
 echo "    Output:   $OUT_SO"

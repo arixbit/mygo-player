@@ -168,7 +168,8 @@ EOF
 
     build_common_libraries
 
-    build_ffmpeg darwin --enable-bzlib --enable-iconv \
+    # FFmpeg's AudioToolbox device enumerator uses macOS-only CoreAudio APIs.
+    build_ffmpeg darwin --disable-avdevice --enable-bzlib --enable-iconv \
       --enable-videotoolbox --enable-audiotoolbox --enable-securetransport
 
     fetch_mpv_source

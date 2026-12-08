@@ -12,7 +12,7 @@ Sample footage: *Big Buck Bunny* (© 2008 Blender Foundation, CC-BY 3.0).
 
 ## Install and run
 
-Use the Go and MyGo versions in [go.mod](go.mod). Prebuilt LGPL libmpv is supported for macOS, Windows, Linux (amd64/arm64), iOS (arm64 / simulator), and Android (arm64-v8a / x86_64). `mygo dev` and `mygo build` discover desktop libraries through [mygo-plugin.json](mygo-plugin.json) and bundle mobile libraries via the `internal/mobilempv` native module (`VideoToolbox` + zero-copy `IOSurface` Metal texture on iOS; `MediaCodec` + zero-copy OpenGL ES `TextureView` on Android). Packages that import this plugin can also build for `js/wasm`, where `player.New` returns `errors.ErrUnsupported`.
+Use the Go and MyGo versions in [go.mod](go.mod). Prebuilt LGPL libmpv is supported for macOS, Windows, Linux (amd64/arm64), and iOS (arm64 / simulator). The Android workflow builds arm64-v8a and x86_64 libraries as verification artifacts. For local Android builds, set `MYGO_NATIVE_MPV_ANDROID_DIR` to a directory containing `<abi>/libmpv.so` for each requested ABI. `mygo dev` and `mygo build` discover desktop libraries through [mygo-plugin.json](mygo-plugin.json) and bundle mobile libraries via the `internal/mobilempv` native module (`VideoToolbox` + zero-copy `IOSurface` Metal texture on iOS; `MediaCodec` + zero-copy OpenGL ES `TextureView` on Android). Packages that import this plugin can also build for `js/wasm`, where `player.New` returns `errors.ErrUnsupported`.
 
 ```bash
 go get github.com/arixbit/mygo-player
@@ -81,4 +81,4 @@ Set `MYGO_NATIVE_MPV` to the absolute path of your shared library on desktop (or
 
 ## License
 
-The Go source, examples, and build scripts use the [MIT License](LICENSE). Distributed libmpv binaries use LGPL 2.1 or later. See the [third-party license and relinking notes](THIRD_PARTY_LICENSES.md) if you distribute an app that bundles libmpv.
+The Go source, examples, and build scripts use the [MIT License](LICENSE). The libmpv binaries on GitHub Releases use LGPL 2.1 or later. Android verification builds statically link GMP and Nettle, which require LGPLv3 or GPLv2 terms. See the [third-party license and relinking notes](THIRD_PARTY_LICENSES.md) if you distribute an app that bundles libmpv.

@@ -12,7 +12,7 @@
 
 ## 安装和运行
 
-Go 和 MyGo 版本见 [go.mod](go.mod)。支持 macOS、Windows、Linux（amd64/arm64）以及 iOS（arm64 / 模拟器，VideoToolbox + IOSurface Metal 零拷贝）和 Android（arm64-v8a / x86_64，MediaCodec + OpenGL ES TextureView 零拷贝）。`mygo dev` 和 `mygo build` 在桌面端通过 [mygo-plugin.json](mygo-plugin.json) 发现动态库，在移动端通过 `internal/mobilempv` 原生模块自动打包。导入插件的应用也可构建为 `js/wasm`，该平台的 `player.New` 返回 `errors.ErrUnsupported`。
+Go 和 MyGo 版本见 [go.mod](go.mod)。支持 macOS、Windows、Linux（amd64/arm64）以及 iOS（arm64 / 模拟器，VideoToolbox + IOSurface Metal 零拷贝）。Android 使用 MediaCodec 和 OpenGL ES TextureView 零拷贝渲染。Actions 分别构建 arm64-v8a 和 x86_64 验证产物，本地打包时将 `MYGO_NATIVE_MPV_ANDROID_DIR` 指向含各目标 `<abi>/libmpv.so` 的目录。`mygo dev` 和 `mygo build` 在桌面端通过 [mygo-plugin.json](mygo-plugin.json) 发现动态库，在移动端通过 `internal/mobilempv` 原生模块自动打包。导入插件的应用也可构建为 `js/wasm`，该平台的 `player.New` 返回 `errors.ErrUnsupported`。
 
 ```bash
 go get github.com/arixbit/mygo-player
@@ -39,8 +39,8 @@ err := p.Open("https://media.example.com/episode.mkv", player.OpenOptions{
 
 ## 使用自己的 libmpv
 
-桌面端可将 `MYGO_NATIVE_MPV` 设为动态库的绝对路径；移动端本地调试可分别设置 `MYGO_NATIVE_MPV_IOS_XCFRAMEWORK`（本地 `.xcframework` 路径）或 `MYGO_NATIVE_MPV_ANDROID_DIR`（含 `<abi>/libmpv.so` 的目录）。可使用对应的构建脚本生成严格 LGPL 2.1+ 动态库：[macOS](scripts/build-libmpv-macos.sh)、[iOS](scripts/build-libmpv-ios.sh)、[Android](scripts/build-libmpv-android.sh)、[Windows](scripts/build-libmpv-windows.sh)、[Linux](scripts/build-libmpv-linux.sh)。
+桌面端可将 `MYGO_NATIVE_MPV` 设为动态库的绝对路径；移动端本地调试可分别设置 `MYGO_NATIVE_MPV_IOS_XCFRAMEWORK`（本地 `.xcframework` 路径）或 `MYGO_NATIVE_MPV_ANDROID_DIR`（含 `<abi>/libmpv.so` 的目录）。各平台的构建脚本见[macOS](scripts/build-libmpv-macos.sh)、[iOS](scripts/build-libmpv-ios.sh)、[Android](scripts/build-libmpv-android.sh)、[Windows](scripts/build-libmpv-windows.sh)、[Linux](scripts/build-libmpv-linux.sh)。
 
 ## 许可证
 
-Go 源码、示例和构建脚本采用 [MIT 许可](LICENSE)。预构建 libmpv 采用 LGPL 2.1 或更高版本。分发含 libmpv 的应用时，请参阅[第三方许可及动态替换说明](THIRD_PARTY_LICENSES.md)。
+Go 源码、示例和构建脚本采用 [MIT 许可](LICENSE)。GitHub Release 中的 libmpv 采用 LGPL 2.1 或更高版本。Android 构建验证产物静态链接了 GMP 和 Nettle，适用 LGPLv3 或 GPLv2 条款。分发含 libmpv 的应用时，请参阅[第三方许可及动态替换说明](THIRD_PARTY_LICENSES.md)。
