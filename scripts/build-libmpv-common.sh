@@ -79,7 +79,9 @@ build_common_libraries() {
     linux) placebo_opengl=disabled ;;
   esac
 
-  fetch_tar "https://github.com/fribidi/fribidi/releases/download/v${FRIBIDI_VER}/fribidi-${FRIBIDI_VER}.tar.xz" "$SRC_DIR/fribidi"
+  # Debian mirrors the byte-identical upstream tarball. GitHub release downloads
+  # can return HTTP 403 on hosted runners.
+  fetch_tar "https://deb.debian.org/debian/pool/main/f/fribidi/fribidi_${FRIBIDI_VER}.orig.tar.xz" "$SRC_DIR/fribidi"
   install_static_meson fribidi -Ddocs=false -Dtests=false -Dbin=false
 
   fetch_tar "https://download.savannah.gnu.org/releases/freetype/freetype-${FREETYPE_VER}.tar.xz" "$SRC_DIR/freetype"

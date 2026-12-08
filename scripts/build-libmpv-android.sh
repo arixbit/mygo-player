@@ -172,6 +172,12 @@ echo "    NDK:      $ANDROID_NDK_HOME"
 echo "    Work dir: $WORK_DIR"
 echo "    Output:   $OUT_SO"
 
+# Android's native iconv starts at API 28. Keep subtitle charset detection
+# available on API 26 with the same static libiconv used on Windows.
+LIBICONV_VER="1.18"
+fetch_tar "https://ftp.gnu.org/pub/gnu/libiconv/libiconv-${LIBICONV_VER}.tar.gz" "$SRC_DIR/libiconv"
+install_static_autotools libiconv --disable-nls --disable-rpath
+
 build_common_libraries
 
 # Build static GMP + Nettle + GnuTLS so Android FFmpeg supports HTTPS streams
@@ -204,6 +210,7 @@ install_static_autotools gnutls \
 pkg-config --static --cflags --libs gnutls
 
 build_ffmpeg android \
+  --enable-iconv \
   --enable-jni \
   --enable-mediacodec \
   --enable-gnutls \
@@ -257,7 +264,7 @@ meson setup "$BUILD_DIR/mpv" "$SRC_DIR/mpv" \
   -Dsixel=disabled \
   -Dshaderc=disabled \
   -Dspirv-cross=disabled \
-  -Diconv=disabled \
+  -Diconv=enabled \
   -Dzlib=enabled \
   -Dlcms2=enabled \
   -Dcplugins=disabled \

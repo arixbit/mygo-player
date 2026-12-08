@@ -86,6 +86,7 @@ jobs:
 
       - name: Install ffmpeg for integration tests
         run: |
+          if command -v ffmpeg && command -v ffprobe; then exit 0; fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
 
