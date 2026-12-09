@@ -5,10 +5,12 @@ package iosgl
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc -Wno-deprecated-declarations
-#cgo LDFLAGS: -framework OpenGLES -framework CoreVideo -framework CoreFoundation -framework IOSurface
+#cgo LDFLAGS: -framework OpenGLES -framework CoreVideo -framework CoreFoundation -framework CoreText -framework IOSurface
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreText/CoreText.h>
 #include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <OpenGLES/EAGL.h>
@@ -186,8 +188,58 @@ static void mygo_ios_destroy_slot(uintptr_t surfaceRef, uintptr_t pbRef, uintptr
 		CFRelease((CFTypeRef)(void *)surfaceRef);
 	}
 }
+
+static int mygo_ios_copy_font_path(CTFontRef font, char *buf, size_t bufLen) {
+	if (font == NULL || buf == NULL || bufLen == 0) {
+		return 0;
+	}
+	CFURLRef url = (CFURLRef)CTFontCopyAttribute(font, kCTFontURLAttribute);
+	if (url == NULL) {
+		return 0;
+	}
+	CFStringRef path = CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
+	CFRelease(url);
+	if (path == NULL) {
+		return 0;
+	}
+	Boolean ok = CFStringGetCString(path, buf, (CFIndex)bufLen, kCFStringEncodingUTF8);
+	CFRelease(path);
+	return ok ? 1 : 0;
+}
+
+static int mygo_ios_resolve_font_path(const char *name, int fallbackCJK, char *buf, size_t bufLen) {
+	if (name == NULL || buf == NULL || bufLen == 0) {
+		return 0;
+	}
+	CFStringRef cfName = CFStringCreateWithCString(kCFAllocatorDefault, name, kCFStringEncodingUTF8);
+	if (cfName == NULL) {
+		return 0;
+	}
+	CTFontRef font = CTFontCreateWithName(cfName, 16.0, NULL);
+	CFRelease(cfName);
+	if (font == NULL) {
+		return 0;
+	}
+	if (fallbackCJK) {
+		// UTF-8 for "中文测试"
+		static const char sampleUTF8[] = "\xE4\xB8\xAD\xE6\x96\x87\xE6\xB5\x8B\xE8\xAF\x95";
+		CFStringRef sample = CFStringCreateWithCString(kCFAllocatorDefault, sampleUTF8, kCFStringEncodingUTF8);
+		if (sample != NULL) {
+			CTFontRef fb = CTFontCreateForString(font, sample, CFRangeMake(0, CFStringGetLength(sample)));
+			CFRelease(sample);
+			if (fb != NULL) {
+				CFRelease(font);
+				font = fb;
+			}
+		}
+	}
+	int ok = mygo_ios_copy_font_path(font, buf, bufLen);
+	CFRelease(font);
+	return ok;
+}
 */
 import "C"
+import "unsafe"
 
 type Context uintptr
 
@@ -233,4 +285,20 @@ func (c TextureCache) NewSlot(w, h int) (Slot, int32) {
 
 func DestroySlot(surface, pixelBuffer, cvTexture uintptr, fbo uint32) {
 	C.mygo_ios_destroy_slot(C.uintptr_t(surface), C.uintptr_t(pixelBuffer), C.uintptr_t(cvTexture), C.uint32_t(fbo))
+}
+
+// ResolveFontPath queries public CoreText for the on-disk file path of a named
+// system font (or its CJK fallback font when fallbackCJK is true).
+func ResolveFontPath(name string, fallbackCJK bool) string {
+	cName := C.CString(name)
+	defer C.free(unsafe.Pointer(cName))
+	var buf [1024]C.char
+	fb := C.int(0)
+	if fallbackCJK {
+		fb = 1
+	}
+	if C.mygo_ios_resolve_font_path(cName, fb, &buf[0], C.size_t(len(buf))) == 0 {
+		return ""
+	}
+	return C.GoString(&buf[0])
 }

@@ -5,7 +5,11 @@ package player
 import (
 	"fmt"
 	"image"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,7 +33,132 @@ const (
 	kCVPixelFormatTypeBGRA    int32  = 0x42475241 // 'BGRA'
 )
 
-func defaultVOOptions() [][2]string { return [][2]string{{"vo", "libmpv"}} }
+var (
+	iosFontsOnce   sync.Once
+	iosFontsDir    string
+	iosFontsFamily string
+)
+
+// prepareIOSFontsDir locates a single readable system CJK+Latin font on iOS
+// that uses standard glyf or CFF/CFF2 outlines (explicitly rejecting Apple's
+// iOS 18+ hvgl-only PingFangUI.ttc that FreeType 2.13 cannot parse). Symlinking
+// one validated font into a dedicated directory with sub-font-provider=none
+// prevents libass's CoreText fallback storm on Chinese ASS subtitles while
+// keeping embedded MKV attachment fonts working normally.
+func prepareIOSFontsDir() (dir, family string) {
+	iosFontsOnce.Do(func() {
+		d := filepath.Join(os.TempDir(), "mygo-player-fonts")
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return
+		}
+		if entries, err := os.ReadDir(d); err == nil {
+			for _, e := range entries {
+				_ = os.Remove(filepath.Join(d, e.Name()))
+			}
+		}
+
+		seen := make(map[string]struct{})
+		var candidates []string
+		addCandidate := func(p string) {
+			if p == "" {
+				return
+			}
+			if _, ok := seen[p]; ok {
+				return
+			}
+			seen[p] = struct{}{}
+			candidates = append(candidates, p)
+		}
+
+		// 1. Ask public CoreText for system CJK font file URLs (covers dynamic
+		// MobileAsset paths across iOS versions without hardcoding UUIDs).
+		for _, q := range []struct {
+			name string
+			fb   bool
+		}{
+			{"PingFang SC", false},
+			{"Heiti SC", false},
+			{"STHeitiSC-Light", false},
+			{"Hiragino Sans GB", false},
+			{"Hiragino Sans", false},
+			{"Songti SC", false},
+			{"Arial Unicode MS", false},
+			{"Helvetica", true},
+		} {
+			addCandidate(iosgl.ResolveFontPath(q.name, q.fb))
+		}
+
+		// 2. Well-known static iOS system CJK font locations.
+		for _, p := range []string{
+			"/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+			"/System/Library/Fonts/Core/STHeiti-Medium.ttc",
+			"/System/Library/Fonts/Core/STHeiti-Light.ttc",
+			"/System/Library/Fonts/CoreAddition/STHeiti-Medium.ttc",
+			"/System/Library/Fonts/CoreAddition/STHeiti-Light.ttc",
+			"/System/Library/Fonts/Core/HiraginoSans-W3.ttc",
+			"/System/Library/Fonts/Core/HiraginoSans-W6.ttc",
+			"/System/Library/Fonts/CoreAddition/HiraginoSans-W3.ttc",
+		} {
+			addCandidate(p)
+		}
+
+		// 3. Shallow scan of /System/Library/Fonts for any large CJK font file
+		// in case Apple relocates traditional glyf/CFF CJK fonts on future iOS.
+		const fontRoot = "/System/Library/Fonts"
+		_ = filepath.WalkDir(fontRoot, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if entry.IsDir() {
+				rel, rerr := filepath.Rel(fontRoot, path)
+				if rerr == nil && rel != "." && strings.Count(rel, string(filepath.Separator)) >= 2 {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(entry.Name()))
+			if ext != ".ttc" && ext != ".ttf" && ext != ".otf" {
+				return nil
+			}
+			if info, serr := entry.Info(); serr == nil && info.Size() >= 512<<10 {
+				addCandidate(path)
+			}
+			return nil
+		})
+
+		for _, src := range candidates {
+			info, ok := inspectFontFile(src)
+			if !ok || !info.HasCJK || !info.HasLatin || info.Family == "" {
+				continue
+			}
+			dst := filepath.Join(d, filepath.Base(src))
+			if err := os.Symlink(src, dst); err == nil {
+				iosFontsDir = d
+				iosFontsFamily = info.Family
+				break
+			}
+		}
+	})
+	return iosFontsDir, iosFontsFamily
+}
+
+func defaultVOOptions() [][2]string {
+	opts := [][2]string{
+		{"vo", "libmpv"},
+		// Mobile tile GPUs (Apple GPU via OpenGL ES-on-Metal) avoid expensive
+		// 64-bit float FBO bandwidth and dithering passes by rendering in 8-bit RGBA.
+		{"fbo-format", "rgba8"},
+		{"dither", "no"},
+	}
+	if dir, family := prepareIOSFontsDir(); dir != "" {
+		opts = append(opts,
+			[2]string{"sub-font-provider", "none"},
+			[2]string{"sub-fonts-dir", dir},
+			[2]string{"sub-font", family},
+		)
+	}
+	return opts
+}
 
 func defaultHWDec() HWDecMode { return HWDecAutoSafe }
 
@@ -141,12 +270,29 @@ type iosRenderer struct {
 
 	renderWorker
 
+	renderMu  sync.Mutex  // held around GLES render + fence sync so SetBackground(true) drains synchronously
+	suspended atomic.Bool // true while app is in background; blocks all GLES submissions
+
 	lastMu      sync.Mutex
 	lastSurface uintptr
 	lastW       int
 	lastH       int
 	dirtyGen    atomic.Uint64
 	renderedGen atomic.Uint64
+}
+
+// SetBackground implements backgroundController. Entering background sets the
+// suspended flag and synchronously waits for any in-flight GLES render + fence
+// sync to complete so iOS never terminates the process for background GPU work.
+func (r *iosRenderer) SetBackground(bg bool) {
+	if bg {
+		r.suspended.Store(true)
+		r.renderMu.Lock()
+		r.renderMu.Unlock()
+		return
+	}
+	r.suspended.Store(false)
+	r.RequestRedraw()
 }
 
 func (r *iosRenderer) MarkSurfaceDirty() {
@@ -355,6 +501,12 @@ func (r *iosRenderer) run(ready chan<- error) {
 	}
 
 	r.renderFrames(rctx, func(w, h int, _ bool) bool {
+		r.renderMu.Lock()
+		defer r.renderMu.Unlock()
+		if r.suspended.Load() {
+			return false
+		}
+
 		gen := r.dirtyGen.Load()
 
 		slot, err := pool.acquire(w, h, time.Now())

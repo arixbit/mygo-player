@@ -50,6 +50,14 @@ type platformViewProvider interface {
 	PlatformView() ui.PlatformView
 }
 
+// backgroundController is implemented by GPU renderers whose platform (iOS)
+// forbids GPU submissions in the background and invalidates active hardware
+// decoder sessions (e.g. VideoToolbox kVTInvalidSessionErr -12903) across
+// background transitions.
+type backgroundController interface {
+	SetBackground(bg bool)
+}
+
 func (p *Player) markVisualDirty() {
 	p.visualGen.Add(1)
 	if inv, ok := p.renderer.(surfaceInvalidator); ok {
@@ -165,12 +173,17 @@ type Player struct {
 	customLavfOpts   bool
 	power            *powerGuard
 
-	cmdMu      sync.Mutex // serializes open/close/option mutation with mpv
-	closing    atomic.Bool
-	closed     atomic.Bool
-	lastTarget string          // guarded by cmdMu; reloaded by Play after keep-open=no EOF
-	ssCache    screenshotCache // guarded by cmdMu; cleared on visual mutation/play/close
-	statsMeta  statsMetaCache  // guarded by cmdMu; invalidated by statsMetaGen
+	cmdMu           sync.Mutex // serializes open/close/option mutation with mpv
+	closing         atomic.Bool
+	closed          atomic.Bool
+	configuredHWDec HWDecMode       // guarded by cmdMu; initial or SetHWDec mode
+	bgDesired       atomic.Bool     // true while app is suspended in background
+	needsHWDecReset atomic.Bool     // forces hardware decoder reinit on foreground resume
+	hwdecSuspended  bool            // guarded by cmdMu; true when hwdec was temporarily set to "no"
+	savedHWDec      string          // guarded by cmdMu; hwdec mode to restore on foreground resume
+	lastTarget      string          // guarded by cmdMu; reloaded by Play after keep-open=no EOF
+	ssCache         screenshotCache // guarded by cmdMu; cleared on visual mutation/play/close
+	statsMeta       statsMetaCache  // guarded by cmdMu; invalidated by statsMetaGen
 
 	visualGen    atomic.Uint64 // bumped on any visual/playback/property mutation
 	statsMetaGen atomic.Uint64 // bumped on any file/track/hwdec/reconfig mutation
@@ -315,6 +328,9 @@ func New(opts ...Options) (*Player, error) {
 			if k == "stream-lavf-o" {
 				customLavfOpts = true
 			}
+			if k == "hwdec" {
+				hwdec = HWDecMode(opt.ExtraOptions[k])
+			}
 			if err := client.SetOptionString(k, opt.ExtraOptions[k]); err != nil {
 				return nil, fmt.Errorf("player: set extra option %s: %w", k, err)
 			}
@@ -337,6 +353,7 @@ func New(opts ...Options) (*Player, error) {
 		keepOpen:         keepOpen,
 		networkReconnect: networkReconnect,
 		customLavfOpts:   customLavfOpts,
+		configuredHWDec:  hwdec,
 		releaseReady:     make(chan struct{}),
 		defaultHeaders:   maps.Clone(opt.HTTPHeaders),
 		defaultUA:        opt.UserAgent,
@@ -381,6 +398,12 @@ func New(opts ...Options) (*Player, error) {
 	}
 
 	p.power = newPowerGuard(defaultPowerHooks, preventSleep, pauseOnLock, p.pauseIfPlaying)
+	if bg, ok := renderer.(backgroundController); ok {
+		p.power.watchBackground(
+			func() { p.onBackgroundSuspend(bg) },
+			func() { p.onBackgroundResume(bg) },
+		)
+	}
 	p.publishSnapLocked()
 
 	ok = true
@@ -549,6 +572,7 @@ func (p *Player) Open(target string, opts ...OpenOptions) error {
 }
 
 func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err error) {
+	p.restoreSuspendedHWDecLocked()
 	if useHTTPSBridge {
 		if _, err := parseBridgeTarget(target); err != nil {
 			return false, err
@@ -681,6 +705,7 @@ func (p *Player) Play() error {
 
 // playLocked is Play. Caller holds cmdMu.
 func (p *Player) playLocked() error {
+	p.restoreSuspendedHWDecLocked()
 	p.markVisualDirty()
 	p.ssCache = screenshotCache{}
 	p.mu.RLock()
@@ -1097,7 +1122,23 @@ func (p *Player) SetHWDec(mode HWDecMode) error {
 	if mode == "" {
 		mode = defaultHWDec()
 	}
-	return p.SetPropertyString("hwdec", string(mode))
+	return p.withCommand(func() error {
+		p.configuredHWDec = mode
+		if p.hwdecSuspended {
+			if mode == HWDecNone {
+				p.hwdecSuspended = false
+				p.savedHWDec = ""
+				p.needsHWDecReset.Store(false)
+			} else {
+				p.savedHWDec = string(mode)
+				return nil
+			}
+		}
+		p.markVisualDirty()
+		p.statsMetaGen.Add(1)
+		p.ssCache = screenshotCache{}
+		return p.client.SetPropertyString("hwdec", string(mode))
+	})
 }
 
 // CurrentHWDec returns the active hardware decoder reported by libmpv
@@ -1422,6 +1463,120 @@ func (p *Player) pauseIfPlaying() {
 	}
 	if p.Snapshot().State == StatePlaying {
 		_ = p.Pause()
+	}
+}
+
+func (p *Player) onBackgroundSuspend(bg backgroundController) {
+	if p.closing.Load() {
+		return
+	}
+	p.bgDesired.Store(true)
+	p.needsHWDecReset.Store(true)
+	// Synchronously drain any in-flight GPU work and block further background
+	// GPU submissions before returning to the iOS background handler.
+	bg.SetBackground(true)
+	go p.suspendHWDec()
+}
+
+func (p *Player) suspendHWDec() {
+	p.cmdMu.Lock()
+	defer p.cmdMu.Unlock()
+	if p.closed.Load() || !p.bgDesired.Load() || p.hwdecSuspended {
+		return
+	}
+	if p.opts.PauseOnLockScreen == nil || *p.opts.PauseOnLockScreen {
+		if p.loadSnap().State == StatePlaying {
+			_ = p.client.SetPropertyFlag("pause", true)
+		}
+	}
+	p.mu.RLock()
+	loaded := p.fileLoaded
+	p.mu.RUnlock()
+	if !loaded {
+		return
+	}
+	cur, _ := p.client.GetPropertyString("hwdec")
+	if cur == "" {
+		cur = string(p.configuredHWDec)
+	}
+	if cur == "" || cur == string(HWDecNone) {
+		return
+	}
+	p.savedHWDec = cur
+	p.hwdecSuspended = true
+	p.markVisualDirty()
+	p.statsMetaGen.Add(1)
+	p.ssCache = screenshotCache{}
+	// Release the active VideoToolbox session cleanly before iOS invalidates it.
+	_ = p.client.SetPropertyString("hwdec", string(HWDecNone))
+}
+
+func (p *Player) onBackgroundResume(bg backgroundController) {
+	if p.closing.Load() {
+		return
+	}
+	p.bgDesired.Store(false)
+	bg.SetBackground(false)
+	go p.resumeHWDec()
+}
+
+func (p *Player) resumeHWDec() {
+	p.cmdMu.Lock()
+	defer p.cmdMu.Unlock()
+	p.restoreSuspendedHWDecLocked()
+}
+
+// restoreSuspendedHWDecLocked rebuilds the hardware decoder chain after a
+// background transition so VideoToolbox never feeds packets into an
+// OS-invalidated session (-12903). Caller must hold p.cmdMu.
+func (p *Player) restoreSuspendedHWDecLocked() {
+	if p.closed.Load() || p.bgDesired.Load() {
+		return
+	}
+	reset := p.needsHWDecReset.Swap(false)
+	if !p.hwdecSuspended && !reset {
+		return
+	}
+	p.mu.RLock()
+	loaded := p.fileLoaded
+	p.mu.RUnlock()
+
+	if p.hwdecSuspended {
+		restore := p.savedHWDec
+		p.hwdecSuspended = false
+		p.savedHWDec = ""
+		if restore != "" {
+			p.markVisualDirty()
+			p.statsMetaGen.Add(1)
+			p.ssCache = screenshotCache{}
+			_ = p.client.SetPropertyString("hwdec", restore)
+			if p.renderer != nil {
+				p.renderer.RequestRedraw()
+			}
+		}
+		return
+	}
+
+	// Background entered and resumed before suspendHWDec acquired cmdMu;
+	// force a clean hwdec no -> restore cycle so the OS-invalidated
+	// VideoToolbox session is recreated before decoding resumes.
+	if !loaded {
+		return
+	}
+	cur, _ := p.client.GetPropertyString("hwdec")
+	if cur == "" {
+		cur = string(p.configuredHWDec)
+	}
+	if cur == "" || cur == string(HWDecNone) {
+		return
+	}
+	p.markVisualDirty()
+	p.statsMetaGen.Add(1)
+	p.ssCache = screenshotCache{}
+	_ = p.client.SetPropertyString("hwdec", string(HWDecNone))
+	_ = p.client.SetPropertyString("hwdec", cur)
+	if p.renderer != nil {
+		p.renderer.RequestRedraw()
 	}
 }
 
