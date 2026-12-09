@@ -28,46 +28,39 @@ func (f *fakeBackgroundCtrl) snapshot() []bool {
 
 func TestPowerGuardWatchBackground(t *testing.T) {
 	var mu sync.Mutex
-	var suspendFns []func()
-	var resumeFns []func()
+	var resignFns, suspendFns, resumeFns, activeFns []func()
+	add := func(list *[]func(), fn func()) func() {
+		mu.Lock()
+		idx := len(*list)
+		*list = append(*list, fn)
+		mu.Unlock()
+		return func() {
+			mu.Lock()
+			(*list)[idx] = nil
+			mu.Unlock()
+		}
+	}
 	hooks := powerHooks{
-		ready:     func() bool { return false },
-		dispatch:  func(fn func()) { fn() },
-		keepAwake: func(string, bool) func() { return func() {} },
-		onSuspend: func(fn func()) func() {
-			mu.Lock()
-			idx := len(suspendFns)
-			suspendFns = append(suspendFns, fn)
-			mu.Unlock()
-			return func() {
-				mu.Lock()
-				suspendFns[idx] = nil
-				mu.Unlock()
-			}
-		},
-		onResume: func(fn func()) func() {
-			mu.Lock()
-			idx := len(resumeFns)
-			resumeFns = append(resumeFns, fn)
-			mu.Unlock()
-			return func() {
-				mu.Lock()
-				resumeFns[idx] = nil
-				mu.Unlock()
-			}
-		},
+		ready:          func() bool { return false },
+		dispatch:       func(fn func()) { fn() },
+		keepAwake:      func(string, bool) func() { return func() {} },
+		onResignActive: func(fn func()) func() { return add(&resignFns, fn) },
+		onSuspend:      func(fn func()) func() { return add(&suspendFns, fn) },
+		onResume:       func(fn func()) func() { return add(&resumeFns, fn) },
+		onBecomeActive: func(fn func()) func() { return add(&activeFns, fn) },
 	}
 
 	g := newPowerGuard(hooks, false, false, nil)
 	var events []string
 	g.watchBackground(
+		func() { events = append(events, "resign") },
 		func() { events = append(events, "suspend") },
-		func() { events = append(events, "resume") },
+		func() { events = append(events, "active") },
 	)
 
-	fire := func(list []func()) {
+	fire := func(list *[]func()) {
 		mu.Lock()
-		cp := append([]func(){}, list...)
+		cp := append([]func(){}, (*list)...)
 		mu.Unlock()
 		for _, fn := range cp {
 			if fn != nil {
@@ -76,16 +69,24 @@ func TestPowerGuardWatchBackground(t *testing.T) {
 		}
 	}
 
-	fire(suspendFns)
-	fire(resumeFns)
-	if len(events) != 2 || events[0] != "suspend" || events[1] != "resume" {
-		t.Fatalf("events = %v, want [suspend resume]", events)
+	// Exact iOS UIKit order: willResignActive -> didEnterBackground ->
+	// willEnterForeground (onResume must NOT prematurely fire active) -> didBecomeActive.
+	fire(&resignFns)
+	fire(&suspendFns)
+	fire(&resumeFns)
+	if len(events) != 2 || events[0] != "resign" || events[1] != "suspend" {
+		t.Fatalf("events before didBecomeActive = %v, want [resign suspend]", events)
+	}
+	fire(&activeFns)
+	if len(events) != 3 || events[2] != "active" {
+		t.Fatalf("events = %v, want [resign suspend active]", events)
 	}
 
 	g.close()
-	fire(suspendFns)
-	fire(resumeFns)
-	if len(events) != 2 {
+	fire(&resignFns)
+	fire(&suspendFns)
+	fire(&activeFns)
+	if len(events) != 3 {
 		t.Fatalf("events fired after close: %v", events)
 	}
 }
@@ -120,14 +121,16 @@ func TestBackgroundSuspendResumeRebuildsHWDec(t *testing.T) {
 	initialPos := p.Snapshot().Position
 	bg := &fakeBackgroundCtrl{}
 
-	// 1. Simulate iOS entering background: GLES paused synchronously, decoder suspended.
-	p.onBackgroundSuspend(bg)
-	waitFor(t, 3*time.Second, "hwdec suspended to no", func() bool {
+	// 1. Simulate exact iOS UIKit order: willResignActive releases VideoToolbox
+	// BEFORE didEnterBackground freezes GLES.
+	p.onBackgroundResignActive()
+	waitFor(t, 3*time.Second, "hwdec suspended to no on willResignActive", func() bool {
 		hw, _ := p.GetPropertyString("hwdec")
 		return hw == "no"
 	})
+	p.onBackgroundSuspend(bg)
 
-	// 2. Simulate returning to foreground and immediately resuming playback.
+	// 2. Simulate returning to foreground (didBecomeActive) and resuming playback.
 	p.onBackgroundResume(bg)
 	if err := p.Play(); err != nil {
 		t.Fatalf("Play after resume: %v", err)

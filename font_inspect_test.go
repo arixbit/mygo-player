@@ -180,8 +180,69 @@ func TestInspectFontRejectsHVGLOnly(t *testing.T) {
 		{"cmap", buildSynthCmapFormat4([][2]uint16{{'A', 'Z'}, {0x4E00, 0x9FFF}})},
 		{"name", buildSynthName("PingFang SC", "Regular")},
 	})
-	if info, ok := inspectFontReader(bytes.NewReader(hvglFont), int64(len(hvglFont))); ok {
-		t.Fatalf("expected hvgl-only font to be rejected, got %+v", info)
+	if info, reason := inspectFontReaderReason(bytes.NewReader(hvglFont), int64(len(hvglFont))); reason != "hvgl-only" {
+		t.Fatalf("expected hvgl-only rejection, got info=%+v reason=%q", info, reason)
+	}
+}
+
+func TestInspectFontRejectsJapaneseKanjiOnly(t *testing.T) {
+	// Contains 'A', '中' (0x4E2D), and '文' (0x6587), but lacks Simplified Chinese
+	// characters such as '这' (0x8FD9), '视' (0x89C6), '测' (0x6D4B), '实' (0x5B9E), '贝' (0x8D1D).
+	jpFont := buildSynthSFNT("OTTO", []synthTable{
+		{"CFF ", []byte{1, 2, 3, 4}},
+		{"cmap", buildSynthCmapFormat4([][2]uint16{{'A', 'Z'}, {0x4E2D, 0x4E2D}, {0x6587, 0x6587}})},
+		{"name", buildSynthName("Hiragino Sans W3", "Regular")},
+	})
+	info, ok := inspectFontReader(bytes.NewReader(jpFont), int64(len(jpFont)))
+	if !ok {
+		t.Fatal("expected valid CFF font to parse")
+	}
+	if info.HasCJK {
+		t.Fatalf("Japanese-only Kanji font must not pass Simplified Chinese check: %+v", info)
+	}
+}
+
+func TestInspectFontUsesNameID1NotNameID16(t *testing.T) {
+	encodeUTF16 := func(s string) []byte {
+		u16 := utf16.Encode([]rune(s))
+		b := make([]byte, len(u16)*2)
+		for i, v := range u16 {
+			binary.BigEndian.PutUint16(b[i*2:i*2+2], v)
+		}
+		return b
+	}
+	n1 := encodeUTF16("Hiragino Sans GB W3")
+	n16 := encodeUTF16("Hiragino Sans GB")
+	strOff := 6 + 2*12
+	var tbl bytes.Buffer
+	_ = binary.Write(&tbl, binary.BigEndian, uint16(0))
+	_ = binary.Write(&tbl, binary.BigEndian, uint16(2))
+	_ = binary.Write(&tbl, binary.BigEndian, uint16(strOff))
+	// NameID 1
+	_ = binary.Write(&tbl, binary.BigEndian, uint16(3))
+	_ = binary.Write(&tbl, binary.BigEndian, uint16(1))
+	_ = binary.Write(&tbl, binary.BigEndian, uint16(0x0409))
+	_ = binary.Write(&tbl, binary.BigEndian, uint16(1))
+	_ = binary.Write(&tbl, binary.BigEndian, uint16(len(n1)))
+	_ = binary.Write(&tbl, binary.BigEndian, uint16(0))
+	// NameID 16 (must be ignored because FreeType/libass match NameID 1)
+	_ = binary.Write(&tbl, binary.BigEndian, uint16(3))
+	_ = binary.Write(&tbl, binary.BigEndian, uint16(1))
+	_ = binary.Write(&tbl, binary.BigEndian, uint16(0x0409))
+	_ = binary.Write(&tbl, binary.BigEndian, uint16(16))
+	_ = binary.Write(&tbl, binary.BigEndian, uint16(len(n16)))
+	_ = binary.Write(&tbl, binary.BigEndian, uint16(len(n1)))
+	tbl.Write(n1)
+	tbl.Write(n16)
+
+	font := buildSynthSFNT("OTTO", []synthTable{
+		{"CFF ", []byte{1, 2, 3, 4}},
+		{"cmap", buildSynthCmapFormat4([][2]uint16{{'A', 'Z'}, {0x4E00, 0x9FFF}})},
+		{"name", tbl.Bytes()},
+	})
+	info, ok := inspectFontReader(bytes.NewReader(font), int64(len(font)))
+	if !ok || info.Family != "Hiragino Sans GB W3" {
+		t.Fatalf("got %+v, %v; want Family=%q (NameID 1)", info, ok, "Hiragino Sans GB W3")
 	}
 }
 
@@ -245,21 +306,27 @@ func TestInspectRealDarwinSystemFonts(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("darwin system fonts check")
 	}
-	cjkPaths := []string{
-		"/System/Library/Fonts/STHeiti Light.ttc",
-		"/System/Library/Fonts/Hiragino Sans GB.ttc",
+	if jp := "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc"; func() bool { _, err := os.Stat(jp); return err == nil }() {
+		info, ok := inspectFontFile(jp)
+		if !ok || info.HasCJK {
+			t.Fatalf("Japanese-only %q must have HasCJK=false, got %+v, ok=%v", jp, info, ok)
+		}
+	}
+	wantByPath := map[string]string{
+		"/System/Library/Fonts/STHeiti Light.ttc":    "Heiti SC",
+		"/System/Library/Fonts/Hiragino Sans GB.ttc": "Hiragino Sans GB W3",
 	}
 	checked := 0
-	for _, p := range cjkPaths {
+	for p, wantFam := range wantByPath {
 		if _, err := os.Stat(p); err != nil {
 			continue
 		}
 		checked++
 		info, ok := inspectFontFile(p)
-		if !ok || !info.HasCJK || !info.HasLatin || info.Family == "" {
-			t.Fatalf("inspectFontFile(%q) = %+v, %v; want valid CJK+Latin font", p, info, ok)
+		if !ok || !info.HasCJK || !info.HasLatin || info.Family != wantFam {
+			t.Fatalf("inspectFontFile(%q) = %+v, %v; want valid SC+Latin Family=%q", p, info, ok, wantFam)
 		}
-		t.Logf("verified system CJK font %s -> family=%q", p, info.Family)
+		t.Logf("verified system SC font %s -> family=%q", p, info.Family)
 	}
 	if checked == 0 {
 		t.Skip("no standard macOS CJK .ttc found")

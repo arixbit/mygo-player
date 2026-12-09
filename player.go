@@ -213,6 +213,8 @@ type Player struct {
 	invalidate     func()
 }
 
+var platformInitLog func() (prefix, message string)
+
 // New creates and initializes a libmpv Player integrated with MyGo's UI.
 func New(opts ...Options) (*Player, error) {
 	var opt Options
@@ -342,6 +344,11 @@ func New(opts ...Options) (*Player, error) {
 			return nil, fmt.Errorf("player: request log messages: %w", err)
 		}
 	}
+	if opt.OnLog != nil && platformInitLog != nil {
+		if pref, msg := platformInitLog(); msg != "" {
+			opt.OnLog("info", pref, msg)
+		}
+	}
 
 	if err := client.Initialize(); err != nil {
 		return nil, fmt.Errorf("player: initialize libmpv: %w", err)
@@ -400,6 +407,7 @@ func New(opts ...Options) (*Player, error) {
 	p.power = newPowerGuard(defaultPowerHooks, preventSleep, pauseOnLock, p.pauseIfPlaying)
 	if bg, ok := renderer.(backgroundController); ok {
 		p.power.watchBackground(
+			p.onBackgroundResignActive,
 			func() { p.onBackgroundSuspend(bg) },
 			func() { p.onBackgroundResume(bg) },
 		)
@@ -1466,6 +1474,19 @@ func (p *Player) pauseIfPlaying() {
 	}
 }
 
+func (p *Player) onBackgroundResignActive() {
+	if p.closing.Load() {
+		return
+	}
+	// iOS begins revoking VideoToolbox sessions (-12911 / -12903) as soon as
+	// willResignActive fires, before didEnterBackground arrives. Tear down the
+	// hardware decoder session immediately so mpv never feeds packets into a
+	// revoked session or skips forward to the next keyframe.
+	p.bgDesired.Store(true)
+	p.needsHWDecReset.Store(true)
+	go p.suspendHWDec()
+}
+
 func (p *Player) onBackgroundSuspend(bg backgroundController) {
 	if p.closing.Load() {
 		return
@@ -1485,7 +1506,8 @@ func (p *Player) suspendHWDec() {
 		return
 	}
 	if p.opts.PauseOnLockScreen == nil || *p.opts.PauseOnLockScreen {
-		if p.loadSnap().State == StatePlaying {
+		state := p.loadSnap().State
+		if state == StatePlaying || state == StateBuffering {
 			_ = p.client.SetPropertyFlag("pause", true)
 		}
 	}

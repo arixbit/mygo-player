@@ -37,18 +37,26 @@ var (
 	iosFontsOnce   sync.Once
 	iosFontsDir    string
 	iosFontsFamily string
+	iosFontsDiag   string
 )
 
-// prepareIOSFontsDir locates a single readable system CJK+Latin font on iOS
-// that uses standard glyf or CFF/CFF2 outlines (explicitly rejecting Apple's
-// iOS 18+ hvgl-only PingFangUI.ttc that FreeType 2.13 cannot parse). Symlinking
-// one validated font into a dedicated directory with sub-font-provider=none
-// prevents libass's CoreText fallback storm on Chinese ASS subtitles while
-// keeping embedded MKV attachment fonts working normally.
+func init() {
+	platformInitLog = func() (string, string) {
+		prepareIOSFontsDir()
+		return "ios-fonts", iosFontsDiag
+	}
+}
+
+// prepareIOSFontsDir locates a single readable system Simplified Chinese + Latin
+// font on iOS that uses standard glyf or CFF/CFF2 outlines (explicitly rejecting
+// Apple's iOS 18+ hvgl-only PingFangUI.ttc and Japanese-only HiraginoKakuGothic.ttc).
+// If no qualifying font is found on disk, it returns empty strings so libass
+// keeps its default CoreText provider and English ASS subtitles never regress.
 func prepareIOSFontsDir() (dir, family string) {
 	iosFontsOnce.Do(func() {
 		d := filepath.Join(os.TempDir(), "mygo-player-fonts")
 		if err := os.MkdirAll(d, 0o755); err != nil {
+			iosFontsDiag = fmt.Sprintf("mkdir failed: %v", err)
 			return
 		}
 		if entries, err := os.ReadDir(d); err == nil {
@@ -70,8 +78,8 @@ func prepareIOSFontsDir() (dir, family string) {
 			candidates = append(candidates, p)
 		}
 
-		// 1. Ask public CoreText for system CJK font file URLs (covers dynamic
-		// MobileAsset paths across iOS versions without hardcoding UUIDs).
+		// 1. Ask public CoreText for Simplified Chinese system font URLs (covers
+		// dynamic MobileAsset paths across iOS versions without hardcoding UUIDs).
 		for _, q := range []struct {
 			name string
 			fb   bool
@@ -79,65 +87,88 @@ func prepareIOSFontsDir() (dir, family string) {
 			{"PingFang SC", false},
 			{"Heiti SC", false},
 			{"STHeitiSC-Light", false},
+			{"STHeitiSC-Medium", false},
 			{"Hiragino Sans GB", false},
-			{"Hiragino Sans", false},
 			{"Songti SC", false},
+			{"Kaiti SC", false},
+			{"STSong", false},
 			{"Arial Unicode MS", false},
 			{"Helvetica", true},
 		} {
 			addCandidate(iosgl.ResolveFontPath(q.name, q.fb))
 		}
 
-		// 2. Well-known static iOS system CJK font locations.
+		// 2. Well-known static iOS system Simplified Chinese font locations.
 		for _, p := range []string{
 			"/System/Library/Fonts/LanguageSupport/PingFang.ttc",
 			"/System/Library/Fonts/Core/STHeiti-Medium.ttc",
 			"/System/Library/Fonts/Core/STHeiti-Light.ttc",
 			"/System/Library/Fonts/CoreAddition/STHeiti-Medium.ttc",
 			"/System/Library/Fonts/CoreAddition/STHeiti-Light.ttc",
-			"/System/Library/Fonts/Core/HiraginoSans-W3.ttc",
-			"/System/Library/Fonts/Core/HiraginoSans-W6.ttc",
-			"/System/Library/Fonts/CoreAddition/HiraginoSans-W3.ttc",
+			"/System/Library/Fonts/Core/HiraginoSansGB-W3.ttc",
+			"/System/Library/Fonts/Core/HiraginoSansGB-W6.ttc",
+			"/System/Library/Fonts/CoreAddition/HiraginoSansGB-W3.ttc",
 		} {
 			addCandidate(p)
 		}
 
-		// 3. Shallow scan of /System/Library/Fonts for any large CJK font file
-		// in case Apple relocates traditional glyf/CFF CJK fonts on future iOS.
-		const fontRoot = "/System/Library/Fonts"
-		_ = filepath.WalkDir(fontRoot, func(path string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if entry.IsDir() {
-				rel, rerr := filepath.Rel(fontRoot, path)
-				if rerr == nil && rel != "." && strings.Count(rel, string(filepath.Separator)) >= 2 {
-					return filepath.SkipDir
+		// 3. Shallow scan of /System/Library/Fonts and /System/Library/AssetsV2
+		// for any large font file (safely ignoring sandbox EPERM).
+		for _, root := range []struct {
+			dir      string
+			maxDepth int
+		}{
+			{"/System/Library/Fonts", 2},
+			{"/System/Library/AssetsV2", 3},
+		} {
+			_ = filepath.WalkDir(root.dir, func(path string, entry fs.DirEntry, err error) error {
+				if err != nil {
+					return nil
+				}
+				if entry.IsDir() {
+					rel, rerr := filepath.Rel(root.dir, path)
+					if rerr == nil && rel != "." && strings.Count(rel, string(filepath.Separator)) >= root.maxDepth {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				ext := strings.ToLower(filepath.Ext(entry.Name()))
+				if ext != ".ttc" && ext != ".ttf" && ext != ".otf" {
+					return nil
+				}
+				if info, serr := entry.Info(); serr == nil && info.Size() >= 512<<10 {
+					addCandidate(path)
 				}
 				return nil
-			}
-			ext := strings.ToLower(filepath.Ext(entry.Name()))
-			if ext != ".ttc" && ext != ".ttf" && ext != ".otf" {
-				return nil
-			}
-			if info, serr := entry.Info(); serr == nil && info.Size() >= 512<<10 {
-				addCandidate(path)
-			}
-			return nil
-		})
+			})
+		}
 
+		var diagParts []string
 		for _, src := range candidates {
-			info, ok := inspectFontFile(src)
-			if !ok || !info.HasCJK || !info.HasLatin || info.Family == "" {
+			info, reason := inspectFontFileReason(src)
+			base := filepath.Base(src)
+			if reason != "" {
+				if reason != "unreadable" {
+					diagParts = append(diagParts, fmt.Sprintf("%s:%s", base, reason))
+				}
 				continue
 			}
-			dst := filepath.Join(d, filepath.Base(src))
+			if !info.HasCJK || !info.HasLatin || info.Family == "" {
+				diagParts = append(diagParts, fmt.Sprintf("%s:skip(cjk=%v,lat=%v,fam=%q)", base, info.HasCJK, info.HasLatin, info.Family))
+				continue
+			}
+			dst := filepath.Join(d, base)
 			if err := os.Symlink(src, dst); err == nil {
 				iosFontsDir = d
 				iosFontsFamily = info.Family
-				break
+				iosFontsDiag = fmt.Sprintf("selected %s family=%q (checked=%d)", src, info.Family, len(candidates))
+				return
 			}
 		}
+		if len(diagParts) > 12 {
+			diagParts = append(diagParts[:12], fmt.Sprintf("+%d-more", len(diagParts)-12))
+		}
+		iosFontsDiag = fmt.Sprintf("no glyf/CFF SC font found (checked=%d, keeping CoreText): %s", len(candidates), strings.Join(diagParts, ", "))
 	})
 	return iosFontsDir, iosFontsFamily
 }

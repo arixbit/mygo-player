@@ -18,38 +18,59 @@ type fontFileInfo struct {
 }
 
 const (
-	// Probe glyphs used to confirm a font face covers both Latin and CJK.
+	// Probe glyphs used to confirm a font face covers both Latin and Simplified
+	// Chinese (not merely Japanese Kanji like HiraginoKakuGothic.ttc).
 	probeLatinRune = uint32('A')
-	probeCJK1Rune  = uint32('中')
-	probeCJK2Rune  = uint32('文')
 
 	maxTTCFaces    = 64
 	maxSFNTTables  = 128
 	maxTableReadSz = 8 << 20 // 8 MiB cap for cmap/name table reads
 )
 
+// probeSCRunes includes Simplified Chinese characters ('这', '视', '测', '实', '贝')
+// absent from Japanese-only Kanji fonts alongside common CJK characters.
+var probeSCRunes = [...]uint32{
+	'中', // U+4E2D
+	'文', // U+6587
+	'这', // U+8FD9
+	'视', // U+89C6
+	'测', // U+6D4B
+	'实', // U+5B9E
+	'贝', // U+8D1D
+}
+
 // inspectFontFile parses an OpenType / TrueType (.ttf, .otf, .ttc) file header,
 // table directories, cmap, and name tables to verify it contains standard glyf
 // or CFF/CFF2 outlines (rejecting Apple's proprietary hvgl-only PingFangUI.ttc)
-// and covers Latin + CJK glyphs.
+// and covers Latin + Simplified Chinese glyphs.
 func inspectFontFile(path string) (fontFileInfo, bool) {
+	info, reason := inspectFontFileReason(path)
+	return info, reason == ""
+}
+
+func inspectFontFileReason(path string) (fontFileInfo, string) {
 	f, err := os.Open(path)
 	if err != nil {
-		return fontFileInfo{}, false
+		return fontFileInfo{}, "unreadable"
 	}
 	defer f.Close()
 
 	st, err := f.Stat()
 	if err != nil || st.IsDir() || st.Size() < 12 {
-		return fontFileInfo{}, false
+		return fontFileInfo{}, "invalid-file"
 	}
-	return inspectFontReader(f, st.Size())
+	return inspectFontReaderReason(f, st.Size())
 }
 
 func inspectFontReader(r io.ReaderAt, fileSize int64) (fontFileInfo, bool) {
+	info, reason := inspectFontReaderReason(r, fileSize)
+	return info, reason == ""
+}
+
+func inspectFontReaderReason(r io.ReaderAt, fileSize int64) (fontFileInfo, string) {
 	var hdr [12]byte
 	if _, err := r.ReadAt(hdr[:], 0); err != nil {
-		return fontFileInfo{}, false
+		return fontFileInfo{}, "read-error"
 	}
 
 	var faceOffsets []int64
@@ -58,11 +79,11 @@ func inspectFontReader(r io.ReaderAt, fileSize int64) (fontFileInfo, bool) {
 	case "ttcf":
 		numFaces := binary.BigEndian.Uint32(hdr[8:12])
 		if numFaces == 0 || numFaces > maxTTCFaces {
-			return fontFileInfo{}, false
+			return fontFileInfo{}, "bad-ttc"
 		}
 		buf := make([]byte, numFaces*4)
 		if _, err := r.ReadAt(buf, 12); err != nil {
-			return fontFileInfo{}, false
+			return fontFileInfo{}, "bad-ttc"
 		}
 		faceOffsets = make([]int64, 0, numFaces)
 		for i := range numFaces {
@@ -74,14 +95,19 @@ func inspectFontReader(r io.ReaderAt, fileSize int64) (fontFileInfo, bool) {
 	case "\x00\x01\x00\x00", "true", "OTTO":
 		faceOffsets = []int64{0}
 	default:
-		return fontFileInfo{}, false
+		return fontFileInfo{}, "not-sfnt"
 	}
 
 	var best fontFileInfo
 	bestScore := -1
+	sawHVGL := false
 	for _, off := range faceOffsets {
-		info, score, ok := inspectSFNTFace(r, fileSize, off)
-		if !ok {
+		info, score, faceReason := inspectSFNTFace(r, fileSize, off)
+		if faceReason == "hvgl" {
+			sawHVGL = true
+			continue
+		}
+		if faceReason != "" {
 			continue
 		}
 		if score > bestScore {
@@ -90,9 +116,12 @@ func inspectFontReader(r io.ReaderAt, fileSize int64) (fontFileInfo, bool) {
 		}
 	}
 	if bestScore < 0 {
-		return fontFileInfo{}, false
+		if sawHVGL {
+			return fontFileInfo{}, "hvgl-only"
+		}
+		return fontFileInfo{}, "no-valid-outlines"
 	}
-	return best, true
+	return best, ""
 }
 
 type sfntTable struct {
@@ -100,29 +129,29 @@ type sfntTable struct {
 	length int64
 }
 
-func inspectSFNTFace(r io.ReaderAt, fileSize, faceOff int64) (fontFileInfo, int, bool) {
+func inspectSFNTFace(r io.ReaderAt, fileSize, faceOff int64) (fontFileInfo, int, string) {
 	var sfntHdr [12]byte
 	if _, err := r.ReadAt(sfntHdr[:], faceOff); err != nil {
-		return fontFileInfo{}, 0, false
+		return fontFileInfo{}, 0, "read-error"
 	}
 	magic := string(sfntHdr[0:4])
 	if magic != "\x00\x01\x00\x00" && magic != "true" && magic != "OTTO" {
-		return fontFileInfo{}, 0, false
+		return fontFileInfo{}, 0, "not-sfnt"
 	}
 	numTables := int(binary.BigEndian.Uint16(sfntHdr[4:6]))
 	if numTables == 0 || numTables > maxSFNTTables {
-		return fontFileInfo{}, 0, false
+		return fontFileInfo{}, 0, "bad-tables"
 	}
 	dirSize := int64(numTables) * 16
 	if faceOff+12+dirSize > fileSize {
-		return fontFileInfo{}, 0, false
+		return fontFileInfo{}, 0, "bad-tables"
 	}
 	dirBuf := make([]byte, dirSize)
 	if _, err := r.ReadAt(dirBuf, faceOff+12); err != nil {
-		return fontFileInfo{}, 0, false
+		return fontFileInfo{}, 0, "read-error"
 	}
 
-	var hasGlyf, hasCFF bool
+	var hasGlyf, hasCFF, hasHVGL bool
 	var cmapTbl, nameTbl sfntTable
 	for i := range numTables {
 		rec := dirBuf[i*16 : i*16+16]
@@ -141,6 +170,10 @@ func inspectSFNTFace(r io.ReaderAt, fileSize, faceOff int64) (fontFileInfo, int,
 			if length > 0 {
 				hasCFF = true
 			}
+		case "hvgl":
+			if length > 0 {
+				hasHVGL = true
+			}
 		case "cmap":
 			cmapTbl = sfntTable{offset: off, length: length}
 		case "name":
@@ -151,29 +184,38 @@ func inspectSFNTFace(r io.ReaderAt, fileSize, faceOff int64) (fontFileInfo, int,
 	// Reject Apple HVF/hvgl-only fonts (no glyf/CFF outlines) that FreeType 2.13
 	// cannot render.
 	if !hasGlyf && !hasCFF {
-		return fontFileInfo{}, 0, false
+		if hasHVGL {
+			return fontFileInfo{}, 0, "hvgl"
+		}
+		return fontFileInfo{}, 0, "no-outlines"
 	}
 	if cmapTbl.length < 4 || cmapTbl.length > maxTableReadSz || nameTbl.length < 6 || nameTbl.length > maxTableReadSz {
-		return fontFileInfo{}, 0, false
+		return fontFileInfo{}, 0, "missing-tables"
 	}
 
 	cmapBuf := make([]byte, cmapTbl.length)
 	if _, err := r.ReadAt(cmapBuf, cmapTbl.offset); err != nil {
-		return fontFileInfo{}, 0, false
+		return fontFileInfo{}, 0, "read-error"
 	}
 	hasLatin := cmapHasRune(cmapBuf, probeLatinRune)
-	hasCJK := cmapHasRune(cmapBuf, probeCJK1Rune) && cmapHasRune(cmapBuf, probeCJK2Rune)
+	hasCJK := true
+	for _, cp := range probeSCRunes {
+		if !cmapHasRune(cmapBuf, cp) {
+			hasCJK = false
+			break
+		}
+	}
 	if !hasLatin && !hasCJK {
-		return fontFileInfo{}, 0, false
+		return fontFileInfo{}, 0, "no-glyphs"
 	}
 
 	nameBuf := make([]byte, nameTbl.length)
 	if _, err := r.ReadAt(nameBuf, nameTbl.offset); err != nil {
-		return fontFileInfo{}, 0, false
+		return fontFileInfo{}, 0, "read-error"
 	}
 	family, subfamily := parseNameFamily(nameBuf)
 	if family == "" {
-		return fontFileInfo{}, 0, false
+		return fontFileInfo{}, 0, "no-name"
 	}
 
 	// Prefer Simplified Chinese Regular/Light faces inside multi-face CJK .ttc
@@ -202,7 +244,7 @@ func inspectSFNTFace(r io.ReaderAt, fileSize, faceOff int64) (fontFileInfo, int,
 		Family:   family,
 		HasCJK:   hasCJK,
 		HasLatin: hasLatin,
-	}, score, true
+	}, score, ""
 }
 
 func cmapHasRune(cmap []byte, cp uint32) bool {
@@ -334,7 +376,10 @@ func parseNameFamily(tbl []byte) (family, subfamily string) {
 		nameID := binary.BigEndian.Uint16(rec[6:8])
 		length := int(binary.BigEndian.Uint16(rec[8:10]))
 		offset := int(binary.BigEndian.Uint16(rec[10:12]))
-		if nameID != 1 && nameID != 2 && nameID != 16 {
+		// Only read NameID 1 (Font Family) and NameID 2 (Subfamily): FreeType
+		// populates face->family_name from NameID 1, NOT NameID 16 (Typographic
+		// Family), and libass matches memory fonts against face->family_name.
+		if nameID != 1 && nameID != 2 {
 			continue
 		}
 		if strOff+offset+length > len(tbl) || length == 0 {
@@ -348,19 +393,8 @@ func parseNameFamily(tbl []byte) (family, subfamily string) {
 		}
 		switch nameID {
 		case 1:
-			// NameID 1 (legacy family) matches libass family lookup; prefer non-dot names.
 			if !strings.HasPrefix(val, ".") {
-				score += 20
-			}
-			if score > bestFamScore {
-				bestFamScore = score
-				family = val
-			}
-		case 16:
-			// Typographic family (NameID 16) is preferred for multi-weight collections like PingFang SC.
-			score += 5
-			if !strings.HasPrefix(val, ".") {
-				score += 20
+				score += 50
 			}
 			if score > bestFamScore {
 				bestFamScore = score
@@ -378,7 +412,7 @@ func parseNameFamily(tbl []byte) (family, subfamily string) {
 
 func decodeNameRecord(platID, encID, langID uint16, raw []byte) (string, int) {
 	switch platID {
-	case 3: // Windows (UTF-16BE)
+	case 3: // Windows (UTF-16BE) — FreeType's primary family_name source
 		if (encID != 1 && encID != 10) || len(raw)%2 != 0 {
 			return "", -1
 		}
@@ -386,9 +420,9 @@ func decodeNameRecord(platID, encID, langID uint16, raw []byte) (string, int) {
 		for i := range u16 {
 			u16[i] = binary.BigEndian.Uint16(raw[i*2 : i*2+2])
 		}
-		score := 10
+		score := 25
 		if langID == 0x0409 { // en-US
-			score = 30
+			score = 40
 		}
 		return string(utf16.Decode(u16)), score
 	case 0: // Unicode (UTF-16BE)
@@ -406,7 +440,7 @@ func decodeNameRecord(platID, encID, langID uint16, raw []byte) (string, int) {
 		}
 		score := 5
 		if langID == 0 { // English
-			score = 20
+			score = 10
 		}
 		return string(raw), score
 	default:

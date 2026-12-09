@@ -2,6 +2,7 @@ package player
 
 import (
 	"math"
+	"runtime"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -37,6 +38,12 @@ func View(c *ui.Context, p *Player) ui.Element {
 	}
 
 	return ui.Image(c, p.ImageSource()).Fit(ui.Contain).Background(ui.RGB(0, 0, 0)).Draw(func(pt *ui.Painter, r ui.Rect) {
+		if runtime.GOOS == "ios" && p.loadSnap().State == StatePlaying {
+			// Keep iOS ProMotion CADisplayLink pinned to 60 Hz during active video
+			// playback so idle-touch adaptive throttling (120 -> 80 Hz) does not
+			// beat 60 fps frames down to 40 Metal texture imports/sec.
+			pt.AnimationFrameRate(60)
+		}
 		if r.W <= 0 || r.H <= 0 {
 			return
 		}
