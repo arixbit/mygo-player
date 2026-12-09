@@ -16,12 +16,12 @@ plugins {
 // Managed by scripts/update-manifest (do not rename this map or its entries).
 val libmpvAndroidAssets: Map<String, Pair<String, String>> = mapOf(
     "arm64-v8a" to (
-        "https://github.com/arixbit/mygo-player/releases/download/native-mpv/libmpv-android-arm64.so" to
-            "0000000000000000000000000000000000000000000000000000000000000000"
+        "https://github.com/arixbit/mygo-player/releases/download/native-mpv/libmpv-android-arm64-514bf4b1d1d0.so" to
+            "514bf4b1d1d03569f4bfaf2511028cf6f60c8b1ac558c6055f34bd9d7aa466ee"
         ),
     "x86_64" to (
-        "https://github.com/arixbit/mygo-player/releases/download/native-mpv/libmpv-android-amd64.so" to
-            "0000000000000000000000000000000000000000000000000000000000000000"
+        "https://github.com/arixbit/mygo-player/releases/download/native-mpv/libmpv-android-amd64-36e990ff6d98.so" to
+            "36e990ff6d9815a3bbf23c9afacacc6bec0fbcaaea5a569cdf76cf7659fca390"
         ),
 )
 
