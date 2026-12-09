@@ -155,6 +155,10 @@ type Player struct {
 	defaultHeaders  map[string]string
 	defaultUA       string
 	defaultReferrer string
+	activeHeaders   map[string]string // guarded by cmdMu
+	activeUA        string            // guarded by cmdMu
+	activeReferrer  string            // guarded by cmdMu
+	httpsBridge     *httpsBridge      // guarded by cmdMu
 
 	keepOpen         bool
 	networkReconnect bool
@@ -185,6 +189,7 @@ type Player struct {
 	posPending       atomic.Bool  // a throttled time-pos update awaits flushing
 
 	mu             sync.RWMutex
+	bridgeToken    string // guarded by mu; excluded from user-facing titles and track names
 	snap           Snapshot
 	snapPtr        atomic.Pointer[Snapshot] // lock-free RCU copy of snap
 	posNano        atomic.Int64             // atomic mirror of snap.Position (0-alloc time-pos updates)
@@ -336,6 +341,9 @@ func New(opts ...Options) (*Player, error) {
 		defaultHeaders:   maps.Clone(opt.HTTPHeaders),
 		defaultUA:        opt.UserAgent,
 		defaultReferrer:  opt.Referrer,
+		activeHeaders:    maps.Clone(opt.HTTPHeaders),
+		activeUA:         opt.UserAgent,
+		activeReferrer:   opt.Referrer,
 		eventDone:        make(chan struct{}),
 		snap: Snapshot{
 			State:               StateIdle,
@@ -557,8 +565,19 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 	if err := p.applyHTTPConfig(headers, ua, ref); err != nil {
 		return false, err
 	}
+	p.activeHeaders = headers
+	p.activeUA = ua
+	p.activeReferrer = ref
+
+	if p.httpsBridge != nil {
+		p.httpsBridge.ResetSession()
+	}
+	loadTarget, err := p.proxyTargetLocked(target, headers, ua, ref)
+	if err != nil {
+		return false, err
+	}
 	if p.networkReconnect && !p.customLavfOpts {
-		if isHTTPURL(target) {
+		if isHTTPURL(loadTarget) {
 			_ = p.client.SetPropertyString("stream-lavf-o", defaultReconnectLavfOpts)
 		} else {
 			_ = p.client.SetPropertyString("stream-lavf-o", "")
@@ -576,7 +595,18 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 		_ = p.client.SetPropertyString("start", "none")
 	}
 	if len(opt.Subtitles) > 0 {
-		if err := p.client.SetPropertyStringList("sub-files", opt.Subtitles); err != nil {
+		subs := opt.Subtitles
+		if useHTTPSBridge {
+			subs = make([]string, len(opt.Subtitles))
+			for i, s := range opt.Subtitles {
+				proxied, perr := p.proxyTargetLocked(s, headers, ua, ref)
+				if perr != nil {
+					return false, perr
+				}
+				subs[i] = proxied
+			}
+		}
+		if err := p.client.SetPropertyStringList("sub-files", subs); err != nil {
 			return false, err
 		}
 	} else {
@@ -596,9 +626,9 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 	p.publishSnapLocked()
 	p.mu.Unlock()
 	p.posForce.Store(true)
-	p.lastTarget = target
+	p.lastTarget = loadTarget
 
-	if err := p.client.Command("loadfile", target, "replace"); err != nil {
+	if err := p.client.Command("loadfile", loadTarget, "replace"); err != nil {
 		p.mu.Lock()
 		p.snap.State = StateError
 		p.snap.Err = err
@@ -965,7 +995,11 @@ func (p *Player) AddSubtitleFile(path string, flags ...SubtitleFlag) error {
 		flag = flags[0]
 	}
 	return p.changeTracks(func() error {
-		if err := p.client.Command("sub-add", path, string(flag)); err != nil {
+		subTarget, err := p.proxyTargetLocked(path, p.activeHeaders, p.activeUA, p.activeReferrer)
+		if err != nil {
+			return err
+		}
+		if err := p.client.Command("sub-add", subTarget, string(flag)); err != nil {
 			return err
 		}
 		if flag == SubtitleSelect {
@@ -1019,6 +1053,7 @@ func (p *Player) SetHTTPHeaders(headers map[string]string) error {
 		return ErrClosed
 	}
 	p.defaultHeaders = maps.Clone(headers)
+	p.activeHeaders = maps.Clone(headers)
 	return p.applyHTTPConfig(p.defaultHeaders, p.defaultUA, p.defaultReferrer)
 }
 
@@ -1030,6 +1065,7 @@ func (p *Player) SetUserAgent(ua string) error {
 		return ErrClosed
 	}
 	p.defaultUA = ua
+	p.activeUA = ua
 	return p.applyHTTPConfig(p.defaultHeaders, p.defaultUA, p.defaultReferrer)
 }
 
@@ -1041,6 +1077,7 @@ func (p *Player) SetReferrer(ref string) error {
 		return ErrClosed
 	}
 	p.defaultReferrer = ref
+	p.activeReferrer = ref
 	return p.applyHTTPConfig(p.defaultHeaders, p.defaultUA, p.defaultReferrer)
 }
 
@@ -1076,7 +1113,11 @@ func (p *Player) GetPropertyString(name string) (string, error) {
 	if p.closed.Load() {
 		return "", ErrClosed
 	}
-	return p.client.GetPropertyString(name)
+	value, err := p.client.GetPropertyString(name)
+	if name == "media-title" && p.httpsBridge != nil {
+		value = bridgeDisplayName(value, p.httpsBridge.token)
+	}
+	return value, err
 }
 
 // --- Audio/video & subtitle fine-tuning ---
@@ -1217,6 +1258,10 @@ func (p *Player) Close() error {
 
 	p.cmdMu.Lock()
 	p.closed.Store(true)
+	if p.httpsBridge != nil {
+		p.httpsBridge.Close()
+		p.httpsBridge = nil
+	}
 	p.markVisualDirty()
 	p.statsMetaGen.Add(1)
 	p.ssCache = screenshotCache{}
@@ -1250,6 +1295,37 @@ func (p *Player) destroy() {
 		p.client.TerminateDestroy()
 		p.cmdMu.Unlock()
 	})
+}
+
+// Android HTTP inputs can redirect to HTTPS or refer to HTTPS HLS resources.
+// Route both schemes through the Go bridge. Caller holds p.cmdMu.
+func (p *Player) proxyTargetLocked(target string, headers map[string]string, ua, ref string) (string, error) {
+	if !useHTTPSBridge || !isHTTPURL(target) {
+		return target, nil
+	}
+	if p.httpsBridge == nil {
+		b, err := newHTTPSBridge(nil)
+		if err != nil {
+			return "", err
+		}
+		p.httpsBridge = b
+	}
+	p.mu.Lock()
+	p.bridgeToken = p.httpsBridge.token
+	p.mu.Unlock()
+	return p.httpsBridge.Register(strings.TrimSpace(target), headers, ua, ref)
+}
+
+// libmpv may substitute its input URL for a missing media or subtitle title.
+func bridgeDisplayName(value, token string) string {
+	if token == "" || !strings.Contains(value, token) {
+		return value
+	}
+	name, _ := externalName(value)
+	if strings.Contains(name, token) {
+		return ""
+	}
+	return name
 }
 
 func (p *Player) onEventGoroutine() bool {
@@ -1843,7 +1919,7 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 		}
 	case propMediaTitle:
 		if hasStr {
-			p.snap.MediaTitle = mpv.GoString(*(*unsafe.Pointer)(ep.Data))
+			p.snap.MediaTitle = bridgeDisplayName(mpv.GoString(*(*unsafe.Pointer)(ep.Data)), p.bridgeToken)
 			changed, snapDirty = true, true
 		} else if isNone {
 			p.snap.MediaTitle = ""
@@ -2009,6 +2085,12 @@ func (p *Player) refreshTracks() {
 		}
 	}
 	p.mu.Lock()
+	if p.bridgeToken != "" {
+		for i := range tracks {
+			tracks[i].Title = bridgeDisplayName(tracks[i].Title, p.bridgeToken)
+			tracks[i].ExternalFilename = bridgeDisplayName(tracks[i].ExternalFilename, p.bridgeToken)
+		}
+	}
 	p.snap.Tracks = tracks
 	p.snap.AudioTrackID = activeAudio
 	p.snap.SubTrackID = activeSub

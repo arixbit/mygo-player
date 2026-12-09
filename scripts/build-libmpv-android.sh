@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Builds a self-contained libmpv.so for Android build verification
+# Builds a self-contained, strictly LGPL-2.1-or-later libmpv.so for Android
 # (arm64-v8a or x86_64) with 16 KB ELF page alignment, MediaCodec JNI hardware
-# decoding, OpenGL ES / EGL Android zero-copy output, OpenSL ES audio,
-# and GnuTLS HTTPS support using Android's system CA trust store.
+# decoding, OpenGL ES / EGL Android zero-copy output, and OpenSL ES audio.
+# HTTPS streams on Android are handled in Go via the standard library crypto/tls
+# loopback bridge so no LGPLv3/Apache/nonfree TLS C library is linked.
 #
 # Usage:
 #   ./scripts/build-libmpv-android.sh <arm64-v8a|arm64|x86_64|amd64> [output-so-path]
@@ -12,12 +13,10 @@
 #   ANDROID_API       Minimum Android API level (default: 26)
 #   MPV_VERSION       Upstream mpv version without leading v (default: 0.40.0)
 #
-# Build constraints:
+# License guarantee:
 #   - FFmpeg is configured WITHOUT --enable-gpl, --enable-version3, or --enable-nonfree.
 #   - mpv is configured with -Dgpl=false.
-#   - Static GMP and Nettle use LGPLv3-or-later or GPLv2-or-later. Keep this
-#     artifact out of the repository's LGPL-2.1-or-later release.
-#   - The NDK static C++ runtime avoids a libc++_shared.so dependency.
+#   - The NDK static libc++ and libc++abi runtimes use Apache-2.0 WITH LLVM-exception.
 #   - Final verification asserts 16 KB PT_LOAD alignment, Android-system-only DT_NEEDED,
 #     and exported mpv_* + av_jni_set_java_vm symbols.
 set -euo pipefail
@@ -169,7 +168,7 @@ chmod +x "$WORK_DIR/bin/pkg-config-static"
 MPV_CROSS_FILE="$BUILD_DIR/mpv-android-cross.ini"
 sed "s|pkg-config = 'pkg-config'|pkg-config = '$WORK_DIR/bin/pkg-config-static'|" "$MESON_CROSS_FILE" > "$MPV_CROSS_FILE"
 
-echo "==> Building verification-only libmpv $MPV_VER for Android/$ANDROID_ABI (API $ANDROID_API)"
+echo "==> Building strictly LGPL 2.1+ self-contained libmpv $MPV_VER for Android/$ANDROID_ABI (API $ANDROID_API)"
 echo "    NDK:      $ANDROID_NDK_HOME"
 echo "    Work dir: $WORK_DIR"
 echo "    Output:   $OUT_SO"
@@ -182,42 +181,23 @@ install_static_autotools libiconv --disable-nls --disable-rpath
 
 build_common_libraries
 
-# Build static GMP + Nettle + GnuTLS so Android FFmpeg supports HTTPS streams
-# against Android's system CA store (/system/etc/security/cacerts) without
-# enabling GPL, version3, or nonfree in FFmpeg.
-fetch_tar "https://ftp.gnu.org/gnu/gmp/gmp-${GMP_VER}.tar.xz" "$SRC_DIR/gmp"
-install_static_autotools gmp --disable-assembly
-
-fetch_tar "https://ftp.gnu.org/gnu/nettle/nettle-${NETTLE_VER}.tar.gz" "$SRC_DIR/nettle"
-install_static_autotools nettle --disable-documentation --disable-openssl --disable-assembler
-
-fetch_tar "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-${GNUTLS_VER}.tar.xz" "$SRC_DIR/gnutls"
-install_static_autotools gnutls \
-  --with-included-libtasn1 \
-  --with-included-unistring \
-  --without-p11-kit \
-  --without-tpm \
-  --without-tpm2 \
-  --without-idn \
-  --without-brotli \
-  --without-zstd \
-  --with-default-trust-store-dir=/system/etc/security/cacerts \
-  --disable-doc \
-  --disable-tests \
-  --disable-tools \
-  --disable-cxx \
-  --disable-guile \
-  --disable-nls \
-  --disable-hardware-acceleration
-pkg-config --static --cflags --libs gnutls
-
+# Android HTTPS is bridged in Go via standard library crypto/tls (BSD-3-Clause),
+# avoiding LGPLv3/Apache/nonfree TLS C dependencies inside libmpv.so.
 build_ffmpeg android \
   --enable-iconv \
   --enable-jni \
   --enable-mediacodec \
-  --enable-gnutls \
   --disable-vulkan \
   --disable-x86asm
+
+echo "==> Verifying FFmpeg HTTP/HLS and native TLS configuration"
+grep -Fx '#define CONFIG_GNUTLS 0' "$BUILD_DIR/ffmpeg/config.h"
+for setting in 'HTTP_PROTOCOL 1' 'HLS_DEMUXER 1' 'HTTPS_PROTOCOL 0' 'TLS_PROTOCOL 0'; do
+  grep -Fx "#define CONFIG_$setting" "$BUILD_DIR/ffmpeg/config_components.h" || {
+    echo "ERROR: expected FFmpeg CONFIG_$setting" >&2
+    exit 1
+  }
+done
 
 fetch_mpv_source
 meson setup "$BUILD_DIR/mpv" "$SRC_DIR/mpv" \

@@ -1,0 +1,533 @@
+package player
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net"
+	"net/http"
+	"net/url"
+	"path"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// useHTTPSBridge reports whether this platform routes HTTPS URLs through the
+// in-process pure-Go crypto/tls loopback bridge so libmpv stays strictly
+// LGPL-2.1-or-later without linking LGPLv3/Apache/nonfree TLS C libraries.
+var useHTTPSBridge = runtime.GOOS == "android"
+
+const (
+	// Maximum size of an HLS playlist buffered in memory for URI rewriting.
+	maxPlaylistBytes = 4 << 20 // 4 MiB
+	// Only explicitly opened media and subtitle URLs occupy registry entries.
+	maxBridgeEntries = 4096
+)
+
+var (
+	bridgeCopyBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 128*1024)
+			return &buf
+		},
+	}
+	hlsURIAttribRe = regexp.MustCompile(`URI="([^"]+)"`)
+)
+
+type bridgeEntry struct {
+	id           string
+	target       string
+	headers      map[string]string
+	ua, referrer string
+	session      context.Context
+}
+
+// Only registered roots and the HLS references sealed for those roots can be
+// fetched. Session changes revoke their URLs and cancel upstream requests.
+type httpsBridge struct {
+	token, addr string
+	server      *http.Server
+	transport   *http.Transport
+	client      *http.Client
+	childCipher cipher.AEAD
+
+	mu      sync.RWMutex
+	closed  bool
+	session context.Context
+	cancel  context.CancelFunc
+	nextID  uint64
+	entries map[string]*bridgeEntry
+}
+
+func newHTTPSBridge(transport *http.Transport) (*httpsBridge, error) {
+	var tokBytes [16]byte
+	if _, err := rand.Read(tokBytes[:]); err != nil {
+		return nil, fmt.Errorf("player: generate https bridge token: %w", err)
+	}
+	var key [32]byte
+	if _, err := rand.Read(key[:]); err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, err
+	}
+	childCipher, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		return nil, err
+	}
+	if transport == nil {
+		transport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   15 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          32,
+			MaxIdleConnsPerHost:   8,
+			IdleConnTimeout:       60 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			// Preserve upstream byte framing so HTTP Range requests and
+			// Content-Length match libmpv/FFmpeg expectations exactly.
+			DisableCompression: true,
+		}
+		if err := configureBridgeTLS(transport); err != nil {
+			return nil, err
+		}
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("player: listen https bridge: %w", err)
+	}
+	session, cancel := context.WithCancel(context.Background())
+	b := &httpsBridge{
+		token:       hex.EncodeToString(tokBytes[:]),
+		addr:        ln.Addr().String(),
+		transport:   transport,
+		entries:     make(map[string]*bridgeEntry),
+		session:     session,
+		cancel:      cancel,
+		childCipher: childCipher,
+	}
+	b.client = &http.Client{
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if via[0].Header.Get("Referer") == "" {
+				req.Header.Del("Referer") // The source URL can contain signed query parameters.
+			}
+			for _, prev := range via {
+				if !sameOriginHost(prev.URL, req.URL) {
+					stripCrossOriginHeaders(req.Header)
+					break
+				}
+			}
+			return nil
+		},
+	}
+	b.server = &http.Server{
+		Handler:           b,
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	go func() {
+		_ = b.server.Serve(ln)
+	}()
+	return b, nil
+}
+
+// ResetSession invalidates all URLs registered by previous Open calls so old
+// credentials and HLS segment mappings cannot linger across media switches.
+func (b *httpsBridge) ResetSession() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	b.cancel()
+	clear(b.entries)
+	b.session, b.cancel = context.WithCancel(context.Background())
+}
+
+func (b *httpsBridge) Register(target string, headers map[string]string, ua, referrer string) (string, error) {
+	u, err := url.Parse(target)
+	if err != nil {
+		return "", err
+	}
+	if !isHTTPURL(target) {
+		return target, nil
+	}
+	if u.Hostname() == "" {
+		return "", errors.New("player: missing HTTP media host")
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return "", ErrClosed
+	}
+	for _, existing := range b.entries {
+		if existing.target == target && existing.ua == ua && existing.referrer == referrer && maps.Equal(existing.headers, headers) {
+			return b.entryURL(existing.id, u.Path), nil
+		}
+	}
+	if len(b.entries) >= maxBridgeEntries {
+		return "", errors.New("player: too many registered media resources in this session")
+	}
+	b.nextID++
+	id := strconv.FormatUint(b.nextID, 36)
+	b.entries[id] = &bridgeEntry{id: id, target: target, headers: maps.Clone(headers), ua: ua, referrer: referrer, session: b.session}
+	return b.entryURL(id, u.Path), nil
+}
+
+func (b *httpsBridge) entryURL(id, origPath string) string {
+	name := path.Base(origPath)
+	if name == "." || name == ".." || name == "/" {
+		name = "stream"
+	}
+	return "http://" + b.addr + "/" + b.token + "/" + id + "/" + url.PathEscape(name)
+}
+
+func (b *httpsBridge) Close() {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.closed = true
+	b.cancel()
+	clear(b.entries)
+	b.mu.Unlock()
+	_ = b.server.Close()
+	b.transport.CloseIdleConnections()
+}
+
+func (b *httpsBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// Expected path: /<token>/<id>/<filename>
+	trimmed := strings.TrimPrefix(r.URL.Path, "/")
+	tok, rest, ok := strings.Cut(trimmed, "/")
+	if !ok || subtle.ConstantTimeCompare([]byte(tok), []byte(b.token)) != 1 {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	id, tail, ok := strings.Cut(rest, "/")
+	b.mu.RLock()
+	entry := b.entries[id]
+	b.mu.RUnlock()
+	if !ok || entry == nil {
+		http.NotFound(w, r)
+		return
+	}
+	target, inherit := entry.target, true
+	if sealed, _, child := strings.Cut(tail, "/"); child {
+		ciphertext, err := base64.RawURLEncoding.DecodeString(sealed)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		payload, err := b.childCipher.Open(nil, nil, ciphertext, []byte(id))
+		if err != nil || len(payload) < 2 {
+			http.NotFound(w, r)
+			return
+		}
+		inherit = payload[0] == 1
+		target = string(payload[1:])
+	}
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := context.AfterFunc(entry.session, cancel)
+	defer stop()
+	if entry.session.Err() != nil {
+		http.NotFound(w, r)
+		return
+	}
+	upReq, err := http.NewRequestWithContext(ctx, r.Method, target, nil)
+	if err != nil {
+		http.Error(w, "bad upstream url", http.StatusBadGateway)
+		return
+	}
+	applyEntryHeaders(upReq.Header, entry.headers, entry.ua, entry.referrer)
+	if !inherit {
+		stripCrossOriginHeaders(upReq.Header)
+	}
+	for _, h := range []string{"Range", "If-Range", "If-Modified-Since", "If-None-Match", "Accept"} {
+		if v := r.Header.Get(h); v != "" {
+			upReq.Header.Set(h, v)
+		}
+	}
+	resp, err := b.client.Do(upReq)
+	if err != nil {
+		http.Error(w, "upstream request failed", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	if (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) && isHLSResponse(resp) {
+		if b.servePlaylist(w, upReq, resp, entry, inherit) {
+			return
+		}
+	}
+	copyResponseHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+	if r.Method == http.MethodHead {
+		return
+	}
+	bufPtr := bridgeCopyBufPool.Get().(*[]byte)
+	defer bridgeCopyBufPool.Put(bufPtr)
+	_, _ = io.CopyBuffer(w, resp.Body, *bufPtr)
+}
+
+// A playlist is a new representation with different byte offsets. A partial
+// request (or HEAD) needs the complete upstream playlist to describe it.
+func (b *httpsBridge) servePlaylist(w http.ResponseWriter, req *http.Request, original *http.Response, entry *bridgeEntry, inherit bool) bool {
+	resp := original
+	if req.Method == http.MethodHead || original.StatusCode == http.StatusPartialContent {
+		full := req.Clone(req.Context())
+		full.Method = http.MethodGet
+		for _, h := range []string{"Range", "If-Range", "If-Modified-Since", "If-None-Match"} {
+			full.Header.Del(h)
+		}
+		var err error
+		resp, err = b.client.Do(full)
+		if err != nil {
+			http.Error(w, "read playlist failed", http.StatusBadGateway)
+			return true
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return false
+		}
+	}
+
+	// Retain the original bytes for a mislabeled binary response, including
+	// compressed bytes consumed by gzip's read-ahead.
+	var captured bytes.Buffer
+	var body io.Reader = io.TeeReader(io.LimitReader(resp.Body, maxPlaylistBytes+1), &captured)
+	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+		gz, err := gzip.NewReader(body)
+		if err != nil {
+			http.Error(w, "invalid gzip response", http.StatusBadGateway)
+			return true
+		}
+		defer gz.Close()
+		body = gz
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxPlaylistBytes+1))
+	if !looksLikeM3U8(raw) {
+		if resp != original {
+			return false
+		}
+		copyResponseHeaders(w.Header(), resp.Header)
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, io.MultiReader(&captured, resp.Body))
+		return true
+	}
+	if err != nil || len(raw) > maxPlaylistBytes || captured.Len() > maxPlaylistBytes {
+		http.Error(w, "could not read complete playlist", http.StatusBadGateway)
+		return true
+	}
+
+	// Follow the header policy of the actual redirect chain. Returning to
+	// the initial host cannot restore credentials after an off-origin hop.
+	for current := resp.Request; current.Response != nil; current = current.Response.Request {
+		if !sameOriginHost(current.URL, current.Response.Request.URL) {
+			inherit = false
+			break
+		}
+	}
+	copyResponseHeaders(w.Header(), resp.Header)
+	for _, h := range []string{"Content-Encoding", "Content-Range", "Content-Length", "ETag", "Last-Modified", "Content-MD5", "Digest"} {
+		w.Header().Del(h)
+	}
+	w.Header().Set("Accept-Ranges", "none")
+	w.WriteHeader(http.StatusOK)
+	if req.Method != http.MethodHead {
+		b.writeM3U8(w, raw, resp.Request.URL, entry, inherit)
+	}
+	return true
+}
+
+func (b *httpsBridge) writeM3U8(w io.Writer, raw []byte, baseURL *url.URL, entry *bridgeEntry, inherit bool) {
+	resolveAndProxy := func(rawRef string) string {
+		ref := strings.TrimSpace(rawRef)
+		if ref == "" {
+			return rawRef
+		}
+		parsed, err := url.Parse(ref)
+		if err != nil {
+			return rawRef
+		}
+		abs := baseURL.ResolveReference(parsed)
+		scheme := strings.ToLower(abs.Scheme)
+		if scheme != "https" && scheme != "http" {
+			return rawRef
+		}
+
+		// Bind the child to the registered root and its effective credential
+		// policy. The URL and signed upstream query never appear as plaintext.
+		target := abs.String()
+		payload := make([]byte, 1, 1+len(target))
+		if inherit && sameOriginHost(baseURL, abs) {
+			payload[0] = 1
+		}
+		payload = append(payload, target...)
+		sealed := b.childCipher.Seal(nil, nil, payload, []byte(entry.id))
+		return b.entryURL(entry.id+"/"+base64.RawURLEncoding.EncodeToString(sealed), abs.Path)
+	}
+
+	// Write incrementally because a short relative URI may expand to a long
+	// absolute URL. Memory use stays independent of the number of segments.
+	out := bufio.NewWriter(w)
+	defer out.Flush()
+	for line := range bytes.Lines(bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})) {
+		if entry.session.Err() != nil {
+			return
+		}
+		text := string(line)
+		trimmed := strings.TrimSpace(text)
+		switch {
+		case strings.HasPrefix(trimmed, "#"):
+			text = hlsURIAttribRe.ReplaceAllStringFunc(text, func(match string) string {
+				return `URI="` + resolveAndProxy(match[len(`URI="`):len(match)-1]) + `"`
+			})
+		case trimmed != "":
+			text = resolveAndProxy(trimmed)
+			if line[len(line)-1] == '\n' {
+				text += "\n"
+			}
+		}
+		if _, err := out.WriteString(text); err != nil {
+			return
+		}
+	}
+}
+
+func applyEntryHeaders(dst http.Header, headers map[string]string, ua, referrer string) {
+	var effUA, effRef string
+	effUA = ua
+	effRef = referrer
+	for k, v := range headers {
+		ck := cleanHeaderKey(k)
+		if ck == "" {
+			continue
+		}
+		cv := stripCRLF(v)
+		switch {
+		case strings.EqualFold(ck, "user-agent"):
+			if effUA == "" {
+				effUA = cv
+			}
+		case strings.EqualFold(ck, "referer") || strings.EqualFold(ck, "referrer"):
+			if effRef == "" {
+				effRef = cv
+			}
+		case strings.EqualFold(ck, "host"):
+			continue
+		default:
+			dst.Set(ck, cv)
+		}
+	}
+	if effUA != "" {
+		dst.Set("User-Agent", stripCRLF(effUA))
+	} else if dst.Get("User-Agent") == "" {
+		dst.Set("User-Agent", "libmpv")
+	}
+	if effRef != "" {
+		dst.Set("Referer", stripCRLF(effRef))
+	}
+}
+
+// A media entry may carry arbitrary application credentials, including custom
+// headers. Only representation and explicitly configured client metadata cross
+// an origin boundary.
+func stripCrossOriginHeaders(headers http.Header) {
+	for k := range headers {
+		switch http.CanonicalHeaderKey(k) {
+		case "Accept", "Accept-Language", "Accept-Encoding", "User-Agent", "Referer", "Range",
+			"If-Range", "If-Modified-Since", "If-None-Match", "Cache-Control":
+		default:
+			headers.Del(k)
+		}
+	}
+}
+
+func copyResponseHeaders(dst, src http.Header) {
+	for k, vals := range src {
+		if isHopByHopHeader(k) {
+			continue
+		}
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}
+
+func isHopByHopHeader(k string) bool {
+	switch strings.ToLower(k) {
+	case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+		"te", "trailer", "transfer-encoding", "upgrade":
+		return true
+	}
+	return false
+}
+
+func sameOriginHost(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Hostname(), b.Hostname()) && effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func isHLSResponse(resp *http.Response) bool {
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "mpegurl") {
+		return true
+	}
+	if resp.Request != nil && resp.Request.URL != nil {
+		p := strings.ToLower(resp.Request.URL.Path)
+		if strings.HasSuffix(p, ".m3u8") || strings.HasSuffix(p, ".m3u") {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeM3U8(b []byte) bool {
+	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF}) // UTF-8 BOM
+	b = bytes.TrimSpace(b)
+	return bytes.HasPrefix(b, []byte("#EXTM3U"))
+}

@@ -24,7 +24,7 @@ on:
           - linux
         default: "all"
       publish_release:
-        description: "Publish desktop and iOS libraries with updated manifests"
+        description: "Publish the selected libraries and generate their manifests with SHA-256 checksums"
         type: boolean
         default: true
   push:
@@ -369,7 +369,7 @@ jobs:
             python3-jinja2 \
             gawk
 
-      - name: Build Android libmpv.so for verification (${{ matrix.abi }})
+      - name: Build self-contained LGPL 2.1+ Android libmpv.so (${{ matrix.abi }})
         env:
           MPV_VERSION: ${{ github.event.inputs.mpv_version || '0.40.0' }}
           ANDROID_API: "26"
@@ -377,7 +377,7 @@ jobs:
           chmod +x scripts/build-libmpv-android.sh
           ./scripts/build-libmpv-android.sh "${{ matrix.abi }}" "dist/libmpv-android-${{ matrix.goarch }}.so"
 
-      - name: Upload Android build verification artifact
+      - name: Upload built Android shared library artifact
         uses: actions/upload-artifact@v4
         with:
           name: libmpv-android-${{ matrix.goarch }}
@@ -385,11 +385,11 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [build-macos, build-windows, build-windows-arm64, build-linux, build-ios]
+    needs: [build-macos, build-windows, build-windows-arm64, build-linux, build-ios, build-android]
     runs-on: ubuntu-latest
     if: >-
       always() &&
-      (github.event_name == 'push' || (inputs.publish_release && inputs.targets != 'android')) &&
+      (github.event_name == 'push' || inputs.publish_release) &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
     steps:
@@ -421,6 +421,7 @@ jobs:
           ARGS=(
             -manifest mygo-plugin.json
             -swift-package internal/mobilempv/swift/Package.swift
+            -gradle-file internal/mobilempv/kotlin/build.gradle.kts
             -release "${{ steps.meta.outputs.url }}"
             -out dist/release
           )
@@ -439,6 +440,14 @@ jobs:
           if [[ -f "artifacts/Libmpv-ios-xcframework.zip" ]]; then
             ARGS+=(-ios-xcframework "artifacts/Libmpv-ios-xcframework.zip")
           fi
+          for asset in \
+            arm64-v8a=libmpv-android-arm64.so \
+            x86_64=libmpv-android-amd64.so; do
+            path="artifacts/${asset#*=}"
+            if [[ -f "$path" ]]; then
+              ARGS+=(-android-file "${asset%%=*}=$path")
+            fi
+          done
           go run ./scripts/update-manifest "${ARGS[@]}"
           cat mygo-plugin.json
 
@@ -451,7 +460,7 @@ jobs:
             gh release create "$TAG" \
               --repo "${{ github.repository }}" \
               --title "$TAG" \
-              --notes "Self-contained macOS, Windows, Linux & iOS LGPL-2.1-or-later libmpv dynamic libraries built by GitHub Actions for github.com/arixbit/mygo-player." \
+              --notes "Self-contained macOS, Windows, Linux, iOS & Android LGPL-2.1-or-later libmpv dynamic libraries built by GitHub Actions for github.com/arixbit/mygo-player." \
               --latest=false
           fi
           gh release upload "$TAG" dist/release/* --repo "${{ github.repository }}" --clobber
@@ -463,3 +472,4 @@ jobs:
           path: |
             mygo-plugin.json
             internal/mobilempv/swift/Package.swift
+            internal/mobilempv/kotlin/build.gradle.kts
