@@ -56,7 +56,7 @@ type mobileOptions struct {
 }
 
 func main() {
-	manifestPath := flag.String("manifest", "mygo-plugin.json", "path to mygo-plugin.json")
+	manifestPath := flag.String("manifest", "internal/desktopmpv/mygo-plugin.json", "path to desktop mygo-plugin.json")
 	releaseURL := flag.String("release", "", "base GitHub release download URL (https://github.com/<owner>/<repo>/releases/download/<tag>)")
 	outDir := flag.String("out", "dist/release", "output directory for SHA-256 named release assets")
 	libName := flag.String("name", "mpv", "library name in mygo-plugin.json")

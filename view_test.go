@@ -349,7 +349,7 @@ func TestViewPlatformViewBranch(t *testing.T) {
 	}, 160, 90)
 	tt.Frame()
 
-	// Platform-view-backed renderers (Android zero-copy TextureView) bind the
+	// Platform-view-backed renderers (Android zero-copy SurfaceView) bind the
 	// invalidate hook and render via ui.NativeView rather than ui.Image.
 	if _, _, calls := stub.lastViewport(); calls != 0 {
 		t.Fatalf("platform view renderer should not call SetViewportSize via ui.Image Draw, got %d calls", calls)

@@ -12,7 +12,7 @@ Sample footage: *Big Buck Bunny* (© 2008 Blender Foundation, CC-BY 3.0).
 
 ## Install and run
 
-Use the Go and MyGo versions in [go.mod](go.mod). Prebuilt LGPL-2.1+ libmpv is supported for macOS, Windows, Linux (amd64/arm64), iOS (arm64 / simulator), and Android (arm64-v8a / x86_64). `mygo dev` and `mygo build` discover desktop libraries through [mygo-plugin.json](mygo-plugin.json) and bundle mobile libraries via the `internal/mobilempv` native module (`VideoToolbox` + zero-copy `IOSurface` Metal texture on iOS; `MediaCodec` + zero-copy OpenGL ES `TextureView` on Android). Packages that import this plugin can also build for `js/wasm`, where `player.New` returns `errors.ErrUnsupported`.
+Use the Go and MyGo versions in [go.mod](go.mod). Prebuilt LGPL-2.1+ libmpv is supported for macOS, Windows, Linux (amd64/arm64), iOS (arm64 / simulator), and Android (arm64-v8a / x86_64). `mygo dev` and `mygo build` discover desktop libraries through [internal/desktopmpv/mygo-plugin.json](internal/desktopmpv/mygo-plugin.json) and bundle mobile libraries via the `internal/mobilempv` native module (`VideoToolbox` + zero-copy `IOSurface` Metal texture on iOS; `MediaCodec` + zero-copy OpenGL ES `SurfaceView` on Android). Packages that import this plugin can also build for `js/wasm`, where `player.New` returns `errors.ErrUnsupported`.
 
 ```bash
 go get github.com/arixbit/mygo-player

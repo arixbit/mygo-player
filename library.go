@@ -1,27 +1,10 @@
 package player
 
-import (
-	_ "embed"
-	"path/filepath"
-	"runtime"
-
-	"github.com/arixbit/mygo-player/internal/mpv"
-)
-
-//go:embed mygo-plugin.json
-var pluginManifest []byte
-
-func init() {
-	var dir string
-	if _, file, _, ok := runtime.Caller(0); ok {
-		dir = filepath.Dir(file)
-	}
-	mpv.Configure(pluginManifest, dir)
-}
+import "github.com/arixbit/mygo-player/internal/mpv"
 
 // SetLibraryPath overrides the libmpv shared library path before Load or New is
-// called. Most applications should rely on mygo-plugin.json or MYGO_NATIVE_MPV
-// instead.
+// called. Most applications should rely on desktop mygo-plugin.json, mobile
+// packaging, or MYGO_NATIVE_MPV instead.
 func SetLibraryPath(path string) {
 	mpv.SetLibraryPath(path)
 }

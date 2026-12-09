@@ -419,7 +419,7 @@ jobs:
       - name: Prepare SHA-256 assets and update manifests
         run: |
           ARGS=(
-            -manifest mygo-plugin.json
+            -manifest internal/desktopmpv/mygo-plugin.json
             -swift-package internal/mobilempv/swift/Package.swift
             -gradle-file internal/mobilempv/kotlin/build.gradle.kts
             -release "${{ steps.meta.outputs.url }}"
@@ -449,7 +449,7 @@ jobs:
             fi
           done
           go run ./scripts/update-manifest "${ARGS[@]}"
-          cat mygo-plugin.json
+          cat internal/desktopmpv/mygo-plugin.json
 
       - name: Create or update GitHub Release
         env:
@@ -470,6 +470,6 @@ jobs:
         with:
           name: mygo-plugin-manifest
           path: |
-            mygo-plugin.json
+            internal/desktopmpv/mygo-plugin.json
             internal/mobilempv/swift/Package.swift
             internal/mobilempv/kotlin/build.gradle.kts

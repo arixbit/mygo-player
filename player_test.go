@@ -21,13 +21,15 @@ import (
 
 	"github.com/egoist/mygo/ffi"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/arixbit/mygo-player/internal/desktopmpv"
 )
 
 func TestManifestValid(t *testing.T) {
 	// A path override exercises MyGo's parser without resolving or downloading a binary.
 	override := filepath.Join(t.TempDir(), "mpv")
 	t.Setenv(ffi.EnvVar("mpv"), override)
-	if got, err := ffi.New("mpv", pluginManifest).Path(); err != nil || got != override {
+	if got, err := ffi.New("mpv", desktopmpv.Manifest).Path(); err != nil || got != override {
 		t.Fatalf("MyGo FFI path = %q, %v; want %q", got, err, override)
 	}
 
@@ -42,7 +44,7 @@ func TestManifestValid(t *testing.T) {
 			}
 		}
 	}
-	if err := json.Unmarshal(pluginManifest, &manifest); err != nil {
+	if err := json.Unmarshal(desktopmpv.Manifest, &manifest); err != nil {
 		t.Fatal(err)
 	}
 	if len(manifest.Libraries) != 1 || manifest.Libraries[0].Name != "mpv" {

@@ -1,8 +1,9 @@
 package com.github.arixbit.mygo_player.internal.mobilempv
 
 import android.content.Context
-import android.graphics.SurfaceTexture
-import android.view.TextureView
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.ViewGroup
 import dev.mygo.Native
 import dev.mygo.NativeCloser
 import java.io.File
@@ -51,18 +52,41 @@ fun makeSurface(): Surface {
     return AndroidSurface(Native.activity ?: Native.context)
 }
 
-private class AndroidSurface(context: Context) : TextureView(context), TextureView.SurfaceTextureListener, Surface {
-    private var activeSurface: android.view.Surface? = null
+/**
+ * Hardware-composited SurfaceView video surface embedded underneath MyGo's
+ * translucent on-top UI SurfaceView. Using SurfaceView instead of TextureView
+ * lets libmpv present directly to SurfaceFlinger / HWC without per-frame HWUI
+ * GPU copies or UI-thread invalidations, cutting steady-state CPU/GPU overhead
+ * on 60fps zero-copy MediaCodec playback.
+ */
+private class AndroidSurface(context: Context) : SurfaceView(context), SurfaceHolder.Callback, Surface {
     private var surfaceRef: Long = 0L
     private var surfaceWidth: Int = 0
     private var surfaceHeight: Int = 0
     private var callbacks: SurfaceCallbacks? = null
+    private var lastLPWidth = Int.MIN_VALUE
+    private var lastLPHeight = Int.MIN_VALUE
+    private var lastLPLeft = Int.MIN_VALUE
+    private var lastLPTop = Int.MIN_VALUE
 
     init {
-        // Video frames are opaque; skipping alpha blending avoids an extra GPU
-        // composition pass in SurfaceFlinger / HWUI.
-        isOpaque = true
-        surfaceTextureListener = this
+        holder.addCallback(this)
+    }
+
+    override fun setLayoutParams(params: ViewGroup.LayoutParams?) {
+        val mlp = params as? ViewGroup.MarginLayoutParams
+        val w = params?.width ?: Int.MIN_VALUE
+        val h = params?.height ?: Int.MIN_VALUE
+        val l = mlp?.leftMargin ?: 0
+        val t = mlp?.topMargin ?: 0
+        if (params === layoutParams && w == lastLPWidth && h == lastLPHeight && l == lastLPLeft && t == lastLPTop) {
+            return
+        }
+        lastLPWidth = w
+        lastLPHeight = h
+        lastLPLeft = l
+        lastLPTop = t
+        super.setLayoutParams(params)
     }
 
     override fun attach(cb: SurfaceCallbacks): AutoCloseable {
@@ -77,54 +101,54 @@ private class AndroidSurface(context: Context) : TextureView(context), TextureVi
         }
     }
 
-    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-        releaseSurface()
-        val s = android.view.Surface(st)
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        releaseSurfaceRef()
+        val s = holder.surface ?: return
         val ref = MpvBridge.nativeNewSurfaceGlobalRef(s)
         if (ref == 0L) {
-            s.release()
             return
         }
-        activeSurface = s
+        val frame = holder.surfaceFrame
         surfaceRef = ref
-        surfaceWidth = width
-        surfaceHeight = height
-        callbacks?.onAvailable(ref, width.toLong(), height.toLong())
+        surfaceWidth = frame.width()
+        surfaceHeight = frame.height()
+        callbacks?.onAvailable(ref, surfaceWidth.toLong(), surfaceHeight.toLong())
     }
 
-    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         surfaceWidth = width
         surfaceHeight = height
+        if (surfaceRef == 0L) {
+            val s = holder.surface ?: return
+            val ref = MpvBridge.nativeNewSurfaceGlobalRef(s)
+            if (ref == 0L) return
+            surfaceRef = ref
+            callbacks?.onAvailable(ref, width.toLong(), height.toLong())
+            return
+        }
         callbacks?.onSizeChanged(width.toLong(), height.toLong())
     }
 
-    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
         // Synchronously notify Go first so libmpv detaches vo=gpu / wid=0
-        // before we delete the JNI global reference and release the Surface.
+        // before Android invalidates the Surface and we delete the JNI ref.
         callbacks?.onDestroyed()
-        releaseSurface()
-        return true
-    }
-
-    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
-        // Frames are presented directly by libmpv's EGL/OpenGL ES swap chain.
+        releaseSurfaceRef()
     }
 
     override fun close() {
         callbacks = null
-        releaseSurface()
+        holder.removeCallback(this)
+        releaseSurfaceRef()
     }
 
-    private fun releaseSurface() {
+    private fun releaseSurfaceRef() {
         val ref = surfaceRef
-        val s = activeSurface
         surfaceRef = 0L
-        activeSurface = null
         surfaceWidth = 0
         surfaceHeight = 0
         if (ref != 0L) {
             MpvBridge.nativeDeleteSurfaceGlobalRef(ref)
         }
-        s?.release()
     }
 }

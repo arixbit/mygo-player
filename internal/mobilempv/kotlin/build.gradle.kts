@@ -1,7 +1,7 @@
 // The Kotlin of the native module mobilempv: an Android library that packages
 // prebuilt LGPL-2.1+ libmpv.so per ABI (with SHA-256 verification and 16 KB
 // page alignment), builds the tiny JNI Surface global-ref bridge, and hosts
-// the zero-copy TextureView video surface.
+// the zero-copy SurfaceView video surface.
 import java.io.File
 import java.net.URI
 import java.nio.file.Files
