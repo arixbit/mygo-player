@@ -480,6 +480,34 @@ func TestHTTPSBridgePlayerNetworkPlayback(t *testing.T) {
 	if title := p.Snapshot().MediaTitle; strings.Contains(title, p.httpsBridge.addr) {
 		t.Fatalf("media title contains the bridge URL: %q", title)
 	}
+	for _, tc := range []struct {
+		name, media string
+		opts        OpenOptions
+	}{
+		{"invalid media URL", "https://", OpenOptions{}},
+		{"invalid subtitle URL", redirect.URL + "/movie.mkv", OpenOptions{Subtitles: []string{"https://"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := p.Open(tc.media, tc.opts); err == nil {
+				t.Fatal("Open accepted an incomplete network URL")
+			}
+			req, err := http.NewRequest(http.MethodGet, mpvPath, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Range", "bytes=0-3")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			data, err := io.ReadAll(resp.Body)
+			// A Matroska file starts with the EBML header.
+			if err != nil || resp.StatusCode != http.StatusPartialContent || !bytes.Equal(data, []byte{0x1a, 0x45, 0xdf, 0xa3}) {
+				t.Fatalf("playing media unavailable after failed Open: status=%d, bytes=%x, err=%v", resp.StatusCode, data, err)
+			}
+		})
+	}
 	if err := p.AddSubtitleFile(origin.URL + "/captions.srt"); err != nil {
 		t.Fatal(err)
 	}

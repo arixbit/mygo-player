@@ -168,16 +168,28 @@ func (b *httpsBridge) ResetSession() {
 	b.session, b.cancel = context.WithCancel(context.Background())
 }
 
+// A nil URL denotes an input handled directly by libmpv.
+func parseBridgeTarget(target string) (*url.URL, error) {
+	if !isHTTPURL(target) {
+		return nil, nil
+	}
+	u, err := url.Parse(strings.TrimSpace(target))
+	if err != nil {
+		return nil, err
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("player: missing HTTP media host")
+	}
+	return u, nil
+}
+
 func (b *httpsBridge) Register(target string, headers map[string]string, ua, referrer string) (string, error) {
-	u, err := url.Parse(target)
+	u, err := parseBridgeTarget(target)
 	if err != nil {
 		return "", err
 	}
-	if !isHTTPURL(target) {
+	if u == nil {
 		return target, nil
-	}
-	if u.Hostname() == "" {
-		return "", errors.New("player: missing HTTP media host")
 	}
 
 	b.mu.Lock()

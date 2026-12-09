@@ -191,6 +191,30 @@ func TestBug1NoKeepOpenEOFSingleCallbackAndReplay(t *testing.T) {
 
 // --- Bug 2: Close inside callbacks ---
 
+func TestCloseBridgeAfterMPV(t *testing.T) {
+	requireLibMPVAndFFmpeg(t)
+	p := newTestPlayer(t, Options{})
+	b, err := newHTTPSBridge(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.httpsBridge = b
+	// The session cancellation runs inside bridge.Close, so this observes the
+	// handle at teardown rather than checking both objects after Close returns.
+	cancel := b.cancel
+	handleAtClose := p.client.Handle()
+	b.cancel = func() {
+		handleAtClose = p.client.Handle()
+		cancel()
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if handleAtClose != 0 || p.httpsBridge != nil {
+		t.Fatal("expected the mpv handle to be released before the bridge closes")
+	}
+}
+
 // closeFromCallback runs a player whose callback (selected by install) calls
 // Close, and verifies Close returns within 3s, the event loop exits, the mpv
 // handle is released, and the Player reports ErrClosed afterwards.

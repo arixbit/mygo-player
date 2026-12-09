@@ -549,6 +549,16 @@ func (p *Player) Open(target string, opts ...OpenOptions) error {
 }
 
 func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err error) {
+	if useHTTPSBridge {
+		if _, err := parseBridgeTarget(target); err != nil {
+			return false, err
+		}
+		for _, sub := range opt.Subtitles {
+			if _, err := parseBridgeTarget(sub); err != nil {
+				return false, err
+			}
+		}
+	}
 	// Merge default and per-open HTTP configuration, always resetting previous
 	// per-open headers so credentials never leak across opens. Per-open keys
 	// override defaults case-insensitively ("authorization" replaces
@@ -1258,10 +1268,6 @@ func (p *Player) Close() error {
 
 	p.cmdMu.Lock()
 	p.closed.Store(true)
-	if p.httpsBridge != nil {
-		p.httpsBridge.Close()
-		p.httpsBridge = nil
-	}
 	p.markVisualDirty()
 	p.statsMetaGen.Add(1)
 	p.ssCache = screenshotCache{}
@@ -1293,6 +1299,10 @@ func (p *Player) destroy() {
 	p.destroyOnce.Do(func() {
 		p.cmdMu.Lock()
 		p.client.TerminateDestroy()
+		if p.httpsBridge != nil {
+			p.httpsBridge.Close()
+			p.httpsBridge = nil
+		}
 		p.cmdMu.Unlock()
 	})
 }
