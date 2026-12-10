@@ -30,6 +30,7 @@ type fakePlayer struct {
 	openErr    error
 	addErr     error
 	nAudio     int
+	downloads  int
 }
 
 func newFakePlayer() *fakePlayer {
@@ -136,6 +137,12 @@ func (f *fakePlayer) DisableSubtitleTrack() error {
 	return nil
 }
 
+func (f *fakePlayer) DownloadSubtitleFont() error {
+	f.downloads++
+	f.snap.SubtitleFontStatus = player.SubtitleFontLoading
+	return nil
+}
+
 func (f *fakePlayer) AddSubtitleFile(path string, _ ...player.SubtitleFlag) error {
 	if f.addErr != nil {
 		return f.addErr
@@ -221,6 +228,49 @@ func TestControlsHideWhilePlayingAndComeBack(t *testing.T) {
 	tt.Move(410, 300)
 	if !a.chromeShown || !visible(tt, "Pause") {
 		t.Fatal("moving the pointer should bring the controls back")
+	}
+}
+
+func TestSubtitleFontNotice(t *testing.T) {
+	a, f, tt := newTestApp(t, 320, 600)
+	tt.SetPreferences(ui.Preferences{Pointer: ui.PointerCoarse, TextScale: 1})
+	a.open("/movies/movie.mkv", nil)
+	tt.Frame()
+	tt.Advance(hideChromeAfter + time.Second)
+	size := fmt.Sprintf("(%.1f MB)", float64(player.SubtitleFontDownloadBytes)/1e6)
+	download, retry := "Download "+size, "Retry "+size
+	if visible(tt, download) || visible(tt, retry) {
+		t.Fatal("font actions shown before any missing glyph")
+	}
+	idle := f.snap.SubtitleFontStatus
+	f.snap.SubtitleFontStatus = player.SubtitleFontNeedsDownload
+	tt.Frame()
+	if !tt.HasText("Chinese subtitle font needed") || a.chromeShown {
+		t.Fatal("missing font should be reported even with playback controls hidden")
+	}
+	for _, action := range []string{download, retry} {
+		info, ok := tt.Access(action)
+		if !ok || info.Bounds.X < 0 || info.Bounds.X+info.Bounds.W > 320 || info.Bounds.H < 44 {
+			t.Fatalf("%q not reachable on a narrow screen: %+v", action, info)
+		}
+		snapshot(t, tt, "subtitle-font-"+strings.ToLower(strings.Fields(action)[0]))
+		x, y := info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2
+		tt.FingerDown(x, y)
+		tt.FingerUp(x, y)
+		tt.Frame()
+		if !tt.HasText("Preparing subtitle font…") || visible(tt, download) || visible(tt, retry) {
+			t.Fatalf("unexpected download state: %q", tt.Texts())
+		}
+		f.snap.SubtitleFontStatus = player.SubtitleFontFailed
+		tt.Frame()
+		if !tt.HasText("Subtitle font download failed") {
+			t.Fatal("missing failure feedback")
+		}
+	}
+	f.snap.SubtitleFontStatus = idle
+	tt.Frame()
+	if f.downloads != 2 || visible(tt, download) || visible(tt, retry) || tt.HasText("Preparing subtitle font…") {
+		t.Fatalf("after completion: %d downloads, %q", f.downloads, tt.Texts())
 	}
 }
 

@@ -51,6 +51,7 @@ type mediaPlayer interface {
 	SelectAudioTrack(id int64) error
 	SelectSubtitleTrack(id int64) error
 	DisableSubtitleTrack() error
+	DownloadSubtitleFont() error
 	AddSubtitleFile(path string, flags ...player.SubtitleFlag) error
 	SetSubtitlePos(pos int) error
 }

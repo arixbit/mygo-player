@@ -168,6 +168,8 @@ type Player struct {
 	activeReferrer  string            // guarded by cmdMu
 	httpsBridge     *httpsBridge      // guarded by cmdMu
 
+	subtitleFonts *subtitleFontSupport
+
 	keepOpen         bool
 	networkReconnect bool
 	customLavfOpts   bool
@@ -339,8 +341,13 @@ func New(opts ...Options) (*Player, error) {
 		}
 	}
 
-	if opt.LogLevel != "" {
-		if err := client.RequestLogMessages(opt.LogLevel); err != nil {
+	fontSupport := newSubtitleFontSupport(opt, baseOpts)
+	logLevel := opt.LogLevel
+	if fontSupport != nil && fontSupport.hostLogLimit < 40 {
+		logLevel = "info"
+	}
+	if logLevel != "" {
+		if err := client.RequestLogMessages(logLevel); err != nil {
 			return nil, fmt.Errorf("player: request log messages: %w", err)
 		}
 	}
@@ -356,6 +363,7 @@ func New(opts ...Options) (*Player, error) {
 
 	p := &Player{
 		client:           client,
+		subtitleFonts:    fontSupport,
 		opts:             opt,
 		keepOpen:         keepOpen,
 		networkReconnect: networkReconnect,
@@ -660,6 +668,7 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 	p.ssCache = screenshotCache{}
 	p.statsMeta = statsMetaCache{}
 
+	p.cancelSubtitleFontLocked()
 	p.mu.Lock()
 	p.fileLoaded = false
 	p.resetMediaLocked()
@@ -786,6 +795,7 @@ func (p *Player) Stop() error {
 		p.statsMetaGen.Add(1)
 		p.ssCache = screenshotCache{}
 		p.statsMeta = statsMetaCache{}
+		p.cancelSubtitleFontLocked()
 		if err := p.client.Command("stop"); err != nil {
 			return err
 		}
@@ -961,6 +971,7 @@ func (p *Player) DisableSubtitleTrack() error {
 // SetSubtitleVisible toggles subtitle rendering without changing the selected track.
 func (p *Player) SetSubtitleVisible(visible bool) error {
 	return p.withCommand(func() error {
+		p.cancelSubtitleFontLocked()
 		p.markVisualDirty()
 		p.ssCache = screenshotCache{}
 		if err := p.client.SetPropertyFlag("sub-visibility", visible); err != nil {
@@ -994,6 +1005,7 @@ func (p *Player) DisableSecondarySubtitleTrack() error {
 // changing the selected secondary track.
 func (p *Player) SetSecondarySubtitleVisible(visible bool) error {
 	return p.withCommand(func() error {
+		p.cancelSubtitleFontLocked()
 		p.markVisualDirty()
 		p.ssCache = screenshotCache{}
 		if err := p.client.SetPropertyFlag("secondary-sub-visibility", visible); err != nil {
@@ -1057,6 +1069,9 @@ func (p *Player) changeTracks(change func() error, redraw bool) error {
 		p.markVisualDirty()
 		p.statsMetaGen.Add(1)
 		p.ssCache = screenshotCache{}
+		if redraw {
+			p.cancelSubtitleFontLocked()
+		}
 		if err := change(); err != nil {
 			return err
 		}
@@ -1158,10 +1173,20 @@ func (p *Player) CurrentHWDec() string {
 // SetPropertyString is an escape hatch for setting an arbitrary libmpv property.
 func (p *Player) SetPropertyString(name, value string) error {
 	return p.withCommand(func() error {
+		fontOption := name == "sub-font" || name == "sub-fonts-dir" || name == "sub-font-provider"
+		if fontOption || name == "sid" || name == "secondary-sid" || name == "sub-visibility" || name == "secondary-sub-visibility" {
+			p.cancelSubtitleFontLocked()
+		}
 		p.markVisualDirty()
 		p.statsMetaGen.Add(1)
 		p.ssCache = screenshotCache{}
-		return p.client.SetPropertyString(name, value)
+		if err := p.client.SetPropertyString(name, value); err != nil {
+			return err
+		}
+		if fontOption {
+			p.finishSubtitleFontWatchLocked()
+		}
+		return nil
 	})
 }
 
@@ -1317,6 +1342,7 @@ func (p *Player) Close() error {
 
 	p.cmdMu.Lock()
 	p.closed.Store(true)
+	p.cancelSubtitleFontLocked()
 	p.markVisualDirty()
 	p.statsMetaGen.Add(1)
 	p.ssCache = screenshotCache{}
@@ -1760,13 +1786,18 @@ func (p *Player) eventLoop() {
 		case mpv.EventShutdown:
 			return
 		case mpv.EventLogMessage:
-			if p.opts.OnLog != nil && ev.Data != nil {
+			if ev.Data != nil && (p.opts.OnLog != nil || p.subtitleFonts != nil) {
 				lm := (*mpv.LogMessageEvent)(ev.Data)
-				p.opts.OnLog(
-					mpv.GoString(lm.Level),
-					mpv.GoString(lm.Prefix),
-					strings.TrimRight(mpv.GoString(lm.Text), "\r\n"),
-				)
+				prefix := mpv.GoString(lm.Prefix)
+				msg := strings.TrimRight(mpv.GoString(lm.Text), "\r\n")
+				if p.subtitleFonts != nil && prefix == "sub/ass" {
+					if glyph := missingHanGlyph(msg); glyph != 0 {
+						p.onMissingSubtitleGlyph(glyph)
+					}
+				}
+				if p.opts.OnLog != nil && (p.subtitleFonts == nil || lm.LogLevel <= p.subtitleFonts.hostLogLimit) {
+					p.opts.OnLog(mpv.GoString(lm.Level), prefix, msg)
+				}
 			}
 		case mpv.EventStartFile:
 			p.markVisualDirty()
@@ -1822,6 +1853,11 @@ func (p *Player) eventLoop() {
 }
 
 func (p *Player) handleEndFile(ev *mpv.Event) {
+	if p.subtitleFonts != nil {
+		p.cmdMu.Lock()
+		p.cancelSubtitleFontLocked()
+		p.cmdMu.Unlock()
+	}
 	var endErr error
 	reason := mpv.EndFileEOF
 	if ev.Data != nil {
@@ -2031,7 +2067,7 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 		}
 	case propSubVisibility:
 		if hasFlag {
-			p.snap.SubVisible = *(*int32)(ep.Data) != 0
+			p.snap.SubVisible = *(*int32)(ep.Data) != 0 || p.fontTemporarilyHidden(propSubVisibility)
 			changed, snapDirty, visualDirty = true, true, true
 		}
 	case propSecondarySID:
@@ -2045,7 +2081,7 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 		}
 	case propSecondarySubVis:
 		if hasFlag {
-			p.snap.SecondarySubVisible = *(*int32)(ep.Data) != 0
+			p.snap.SecondarySubVisible = *(*int32)(ep.Data) != 0 || p.fontTemporarilyHidden(propSecondarySubVis)
 			changed, snapDirty, visualDirty = true, true, true
 		}
 	case propTrackListCount:

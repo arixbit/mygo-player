@@ -65,6 +65,10 @@ func main() {
 
 `player.View` is part of MyGo's scene graph. Place controls and other overlays above it using ordinary MyGo layout. The [API reference](https://pkg.go.dev/github.com/arixbit/mygo-player) covers track selection, subtitle and audio timing, chapters, hardware decoding, buffered seeking, screenshots, and playback stats.
 
+On iOS, if a visible subtitle is missing a Han glyph and the player found no usable system Chinese font, it can fetch Noto Sans SC (8.3 MB) from the upstream Noto repository. The font is omitted from the app bundle. The player verifies and caches it in the app's cache directory, then redraws the subtitles at the current position. A valid cache works offline. Apps supplying their own font via `ExtraOptions` retain control.
+
+The example handles `Snapshot.SubtitleFontStatus` in its controls. Custom hosts should show a download button for `SubtitleFontNeedsDownload`, a retry button for `SubtitleFontFailed`, and call `p.DownloadSubtitleFont()` on tap. The player automatically downloads on an online, unmetered connection. Metered connections and Low Data Mode require a tap.
+
 For streaming, pass request headers with each call to `Open`. Per-open headers reset on the next call. Defaults configured on the player continue to apply.
 
 ```go

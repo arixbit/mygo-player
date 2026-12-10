@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"math"
 	"time"
 
@@ -138,7 +139,9 @@ func (a *demoApp) view(c *ui.Context) {
 					a.loadingPill(c, snap)
 				}
 			})
-			a.titleBar(c, snap, has && chrome && a.fullScreen(), l)
+			if !has || !a.subtitleFontNotice(c, snap.SubtitleFontStatus, l) {
+				a.titleBar(c, snap, has && chrome && a.fullScreen(), l)
+			}
 			a.controlBar(c, snap, has, chrome, now, l)
 			if has && dragOver {
 				a.dropTarget(c, l)
@@ -356,6 +359,37 @@ func (a *demoApp) loadingPill(c *ui.Context, s player.Snapshot) {
 		ui.Spinner(c).Size(16, 16)
 		ui.Text(c, label).FontSize(13).TextColor(hudText).ContentTransition(contentSwap)
 	})
+}
+
+// subtitleFontNotice uses the title's corner so the action stays reachable
+// while the playback controls are hidden and leaves the subtitles in view.
+func (a *demoApp) subtitleFontNotice(c *ui.Context, status player.SubtitleFontStatus, l layout) bool {
+	var message, action string
+	switch status {
+	case player.SubtitleFontNeedsDownload:
+		message, action = "Chinese subtitle font needed", "Download"
+	case player.SubtitleFontLoading:
+		message = "Preparing subtitle font…"
+	case player.SubtitleFontFailed:
+		message, action = "Subtitle font download failed", "Retry"
+	default:
+		return false
+	}
+	ui.Row(c.Key("subtitle-font")).Absolute().Top(l.margin).Left(l.margin).
+		MaxWidth(l.w-2*l.margin).AlignItems(ui.Center).Gap(10).Padding(6, 12).
+		Radius(12).Background(hudSurface(c)).Border(1, hudHairline).Children(func() {
+		if action == "" {
+			ui.Spinner(c).Size(16, 16)
+		}
+		ui.Text(c, message).Shrink(1).FontSize(13).TextColor(hudText)
+		if action != "" {
+			label := fmt.Sprintf("%s (%.1f MB)", action, float64(player.SubtitleFontDownloadBytes)/1e6)
+			if ui.PrimaryButton(c.Key("download-font"), label).MinHeight(l.button).Clicked() {
+				a.run("", a.p.DownloadSubtitleFont, func(err error) { a.fail("Couldn’t download the subtitle font", err) })
+			}
+		}
+	})
+	return true
 }
 
 // titleBar names what plays in full screen, where the window's title bar

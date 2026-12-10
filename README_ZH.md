@@ -37,6 +37,10 @@ err := p.Open("https://media.example.com/episode.mkv", player.OpenOptions{
 })
 ```
 
+iOS 上，如果正在显示的字幕缺少汉字，且播放器没有找到可用的系统中文字体，就会按需从 Noto 上游下载 Noto Sans SC（8.3 MB）。首装包不含这份字库。播放器校验文件后存入应用缓存，当前字幕在原进度重新绘制。缓存有效时可离线使用。通过 `ExtraOptions` 指定字幕字体、目录或提供方的宿主仍自行管理字体。
+
+示例播放器已接入下载提示。自定义宿主可在 `Snapshot.SubtitleFontStatus` 为 `SubtitleFontNeedsDownload` 时显示下载按钮，为 `SubtitleFontFailed` 时显示重试按钮，点击后调用 `p.DownloadSubtitleFont()`。网络在线且未标记为计费或低数据模式时自动下载，计费网络或低数据模式下等待用户点击。
+
 在 Android 上，播放器通过本地回环服务获取 HTTP 和 HTTPS 媒体、HLS 播放列表和分片，以及外部字幕。Go 使用 Android 系统根证书验证上游 HTTPS，优先读取 Conscrypt 的 APEX 证书目录。这条网络路径直接使用套接字，应用 Network Security Configuration 中的自定义信任根、证书固定和明文访问策略不会自动生效。
 
 ## 使用自己的 libmpv

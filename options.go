@@ -279,6 +279,8 @@ type OpenOptions struct {
 // Snapshot is an immutable point-in-time summary of player state suitable for
 // reading in UI view functions without taking locks repeatedly.
 type Snapshot struct {
+	// SubtitleFontStatus reports iOS fallback font preparation for the current subtitles.
+	SubtitleFontStatus  SubtitleFontStatus
 	State               State
 	Position            time.Duration
 	Duration            time.Duration
