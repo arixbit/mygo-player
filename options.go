@@ -240,7 +240,7 @@ type Options struct {
 	LogLevel string
 	// ExtraOptions sets arbitrary libmpv options before mpv_initialize.
 	ExtraOptions map[string]string
-	// OnLog receives libmpv log lines when LogLevel is set.
+	// OnLog receives libmpv log lines and iOS subtitle font diagnostics when LogLevel is set.
 	// Runs on the player's background event goroutine.
 	OnLog func(level, prefix, text string)
 	// OnStateChange is invoked when playback state, tracks, or metadata change.

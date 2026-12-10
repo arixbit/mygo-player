@@ -5,6 +5,7 @@ import (
 	"image/color"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -80,6 +81,80 @@ func (s *stubRenderer) lastViewport() (w, h, calls int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.viewportW, s.viewportH, s.viewportCalls
+}
+
+type pacedTestRenderer struct {
+	stubRenderer
+	cadence iosFrameCadence
+	now     time.Time
+}
+
+func (r *pacedTestRenderer) needsWindowFrame() bool { return r.now.Before(r.cadence.until) }
+
+func TestViewSamplesHighRateVideoBetweenNotifications(t *testing.T) {
+	const tick = time.Second / 60
+	r := &pacedTestRenderer{now: time.Unix(1, 0)}
+	p := &Player{renderer: r, snap: Snapshot{State: StatePlaying}}
+	var hidden bool
+	tt := ui.NewTester(func(c *ui.Context) { View(c, p).Fill().Hidden(hidden) }, 8, 8)
+
+	for i := range 61 {
+		r.now = r.now.Add(tick)
+		r.cadence.presented(r.now)
+		want := color.RGBA{R: uint8(i + 1), A: 255}
+		r.setSource(makeSplitBitmap(8, 8, want, want), 8, 8)
+		if i < 2 || i%3 == 0 {
+			p.notifyFrame()
+		}
+		tt.Advance(tick)
+		if got := tt.Image().RGBAAt(4, 4); got != want {
+			t.Fatalf("refresh %d showed %+v, want %+v", i, got, want)
+		}
+	}
+
+	r.now = r.now.Add(3 * tick)
+	tt.Advance(tick)
+	if tt.FramePending() {
+		t.Fatal("stalled producer kept requesting window frames")
+	}
+
+	for range 2 {
+		r.now = r.now.Add(tick)
+		r.cadence.presented(r.now)
+		p.notifyFrame()
+		tt.Advance(tick)
+	}
+	if !tt.FramePending() {
+		t.Fatal("window did not resume sampling when surfaces arrived again")
+	}
+	hidden = true
+	p.notifyFrame()
+	tt.Advance(tick)
+	if tt.FramePending() {
+		t.Fatal("hidden video kept requesting window frames")
+	}
+	hidden = false
+	for _, state := range []State{StatePaused, StateBuffering} {
+		p.snap.State = state
+		p.publishSnapLocked()
+		p.notifyFrame()
+		tt.Advance(tick)
+		if tt.FramePending() {
+			t.Fatalf("window still animating while %v", state)
+		}
+	}
+	// Slow video continues to sample on individual Present notifications.
+	p.snap.State = StatePlaying
+	p.publishSnapLocked()
+	for range 4 {
+		r.now = r.now.Add(time.Second / 24)
+		r.cadence.presented(r.now)
+		p.notifyFrame()
+		tt.Advance(time.Second / 24)
+	}
+	if tt.FramePending() {
+		t.Fatal("24 fps video kept requesting window frames")
+	}
 }
 
 func makeSplitBitmap(w, h int, top, bottom color.RGBA) *ui.Bitmap {

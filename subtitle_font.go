@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 	"unicode"
 
 	"github.com/egoist/mygo"
@@ -25,8 +26,9 @@ const (
 )
 
 type subtitleFontSupport struct {
-	load         func(context.Context, bool) (string, string, error)
+	load         func(context.Context, bool, *subtitleFontTrace) (string, string, error)
 	hostLogLimit int32
+	logs         chan subtitleFontLog
 	// The event loop reads hidden when publishing the user's visibility setting.
 	hidden   atomic.Uint64
 	pending  *subtitleFontRequest // guarded by cmdMu
@@ -62,20 +64,28 @@ func newSubtitleFontSupport(opt Options, base [][2]string) *subtitleFontSupport 
 	case "warn":
 		limit = 30
 	}
-	return &subtitleFontSupport{load: loadIOSSubtitleFont, hostLogLimit: limit}
+	f := &subtitleFontSupport{load: loadIOSSubtitleFont, hostLogLimit: limit}
+	if opt.OnLog != nil && limit >= 20 {
+		f.logs = make(chan subtitleFontLog, 4)
+	}
+	return f
 }
 
 var errFontDownloadConsent = errors.New("subtitle font download needs confirmation")
 
-func loadIOSSubtitleFont(ctx context.Context, confirmed bool) (string, string, error) {
+func loadIOSSubtitleFont(ctx context.Context, confirmed bool, trace *subtitleFontTrace) (string, string, error) {
+	start := time.Now()
 	base, err := os.UserCacheDir()
 	if err != nil {
+		trace.stage("cache", "failed", start, -1)
 		return "", "", err
 	}
 	cache := filepath.Join(base, "mygo-player")
 	if dir, family, ok := cachedSubtitleFont(ctx, cache); ok {
+		trace.stage("cache", "hit", start, -1)
 		return dir, family, nil
 	}
+	trace.stage("cache", "miss", start, -1)
 	if !confirmed {
 		if !mygo.App.IsReady() {
 			return "", "", errFontDownloadConsent
@@ -97,7 +107,7 @@ func loadIOSSubtitleFont(ctx context.Context, confirmed bool) (string, string, e
 			return "", "", err
 		}
 	}
-	dir, family, err := ensureSubtitleFont(ctx, cache)
+	dir, family, err := ensureSubtitleFont(ctx, cache, trace)
 	if err != nil && context.Cause(ctx) != nil {
 		err = context.Cause(ctx)
 	}
@@ -193,15 +203,28 @@ func (p *Player) startSubtitleFontLocked(confirmed bool) {
 	p.setSubtitleFontStatusLocked(SubtitleFontLoading)
 	go func() {
 		defer cancel()
-		dir, family, err := f.load(ctx, confirmed)
+		var trace *subtitleFontTrace
+		if f.logs != nil {
+			trace = &subtitleFontTrace{id: nextSubtitleFontAttempt.Add(1), started: time.Now(), confirmed: confirmed}
+		}
+		dir, family, err := f.load(ctx, confirmed, trace)
 		p.cmdMu.Lock()
 		if p.closing.Load() || f.pending != request {
 			p.cmdMu.Unlock()
+			if trace != nil && !p.closing.Load() {
+				p.queueSubtitleFontLog(trace.complete(context.Canceled))
+			}
 			return
 		}
 		request.cancel = nil
 		if err == nil {
+			start := time.Now()
 			err = p.applySubtitleFontLocked(dir, family)
+			result := "ok"
+			if err != nil {
+				result = "failed"
+			}
+			trace.stage("apply", result, start, -1)
 		}
 		switch {
 		case err == nil:
@@ -213,6 +236,9 @@ func (p *Player) startSubtitleFontLocked(confirmed bool) {
 			p.setSubtitleFontStatusLocked(SubtitleFontFailed)
 		}
 		p.cmdMu.Unlock()
+		if trace != nil {
+			p.queueSubtitleFontLog(trace.complete(err))
+		}
 		p.notifyUI()
 	}()
 }

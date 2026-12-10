@@ -1760,6 +1760,7 @@ func (p *Player) eventLoop() {
 		close(p.eventDone)
 	}()
 	for {
+		p.flushSubtitleFontLogs()
 		if p.closing.Load() {
 			return
 		}

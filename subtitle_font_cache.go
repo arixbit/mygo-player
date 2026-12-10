@@ -22,20 +22,20 @@ const subtitleFontOrigin = "https://raw.githubusercontent.com/notofonts/noto-cjk
 const subtitleFontFamily = "Noto Sans SC"
 
 type subtitleFontAsset struct {
-	path, url, digest string
-	size              int64
+	stage, path, url, digest string
+	size                     int64
 }
 
 // Install the license before the font, outside the directory scanned by libass.
 var subtitleFontAssets = [...]subtitleFontAsset{
-	{"OFL.txt", subtitleFontOrigin + "LICENSE", "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2", 4301},
-	{"fonts/NotoSansSC-Regular.otf", subtitleFontOrigin + "Sans/SubsetOTF/SC/NotoSansSC-Regular.otf", "faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9", SubtitleFontDownloadBytes},
+	{"license", "OFL.txt", subtitleFontOrigin + "LICENSE", "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2", 4301},
+	{"font", "fonts/NotoSansSC-Regular.otf", subtitleFontOrigin + "Sans/SubsetOTF/SC/NotoSansSC-Regular.otf", "faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9", SubtitleFontDownloadBytes},
 }
 
 var subtitleFontInstall = make(chan struct{}, 1)
 
-func ensureSubtitleFont(ctx context.Context, cacheDir string) (dir, family string, err error) {
-	return installSubtitleFont(ctx, cacheDir, http.DefaultClient, subtitleFontAssets[:])
+func ensureSubtitleFont(ctx context.Context, cacheDir string, trace *subtitleFontTrace) (dir, family string, err error) {
+	return installSubtitleFont(ctx, cacheDir, http.DefaultClient, subtitleFontAssets[:], trace)
 }
 
 func cachedSubtitleFont(ctx context.Context, cacheDir string) (dir, family string, ok bool) {
@@ -77,74 +77,85 @@ func (a subtitleFontAsset) cached(ctx context.Context, root string) bool {
 	return err == nil && n == a.size && hex.EncodeToString(hash.Sum(nil)) == a.digest && ctx.Err() == nil
 }
 
-func installSubtitleFont(ctx context.Context, cacheDir string, client *http.Client, assets []subtitleFontAsset) (dir, family string, err error) {
+func installSubtitleFont(ctx context.Context, cacheDir string, client *http.Client, assets []subtitleFontAsset, trace *subtitleFontTrace) (dir, family string, err error) {
 	root, err := subtitleFontRoot(cacheDir)
 	if err != nil {
 		return "", "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
+	waitStart := time.Now()
 	select {
 	case subtitleFontInstall <- struct{}{}:
 		defer func() { <-subtitleFontInstall }()
+		trace.stage("wait", "ok", waitStart, -1)
 	case <-ctx.Done():
+		trace.stage("wait", "cancelled", waitStart, -1)
 		return "", "", ctx.Err()
 	}
 	for _, asset := range assets {
+		start := time.Now()
 		if asset.cached(ctx, root) {
+			trace.stage(asset.stage, "cached", start, 0)
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return "", "", err
 		}
-		if err := asset.download(ctx, client, root); err != nil {
+		n, err := asset.download(ctx, client, root)
+		if err != nil {
+			trace.stage(asset.stage, "failed", start, n)
 			return "", "", fmt.Errorf("cache subtitle font %s: %w", filepath.Base(asset.path), err)
 		}
+		trace.stage(asset.stage, "downloaded", start, n)
 	}
 	return filepath.Join(root, "fonts"), subtitleFontFamily, nil
 }
 
-func (a subtitleFontAsset) download(ctx context.Context, client *http.Client, root string) error {
+func (a subtitleFontAsset) download(ctx context.Context, client *http.Client, root string) (int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.url, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		return 0, fontContentError(fmt.Sprintf("http-%d", resp.StatusCode))
 	}
 	if resp.ContentLength >= 0 && resp.ContentLength != a.size {
-		return fmt.Errorf("unexpected size %d, want %d", resp.ContentLength, a.size)
+		return 0, fontContentError(fmt.Sprintf("content-length-%d-want-%d", resp.ContentLength, a.size))
 	}
 	dest := filepath.Join(root, a.path)
 	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-		return err
+		return 0, err
 	}
 	// Keep partial files out of the scanned fonts directory. Renaming on the
 	// same volume publishes only verified bytes, also across app processes.
 	file, err := os.CreateTemp(root, ".download-*")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer os.Remove(file.Name())
 	hash := sha256.New()
 	n, copyErr := io.Copy(io.MultiWriter(file, hash), io.LimitReader(resp.Body, a.size+1))
 	closeErr := file.Close()
 	if copyErr != nil {
-		return copyErr
+		return n, copyErr
 	}
 	if closeErr != nil {
-		return closeErr
+		return n, closeErr
 	}
-	if n != a.size || hex.EncodeToString(hash.Sum(nil)) != a.digest {
-		return errors.New("content failed size or SHA-256 verification")
+	if n != a.size {
+		return n, fontContentError(fmt.Sprintf("size-%d-want-%d", n, a.size))
+	}
+	if hex.EncodeToString(hash.Sum(nil)) != a.digest {
+		return n, fontContentError("sha256-mismatch")
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return n, err
 	}
-	return os.Rename(file.Name(), dest)
+	return n, os.Rename(file.Name(), dest)
 }

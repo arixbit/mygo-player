@@ -305,6 +305,7 @@ type iosRenderer struct {
 	suspended atomic.Bool // true while app is in background; blocks all GLES submissions
 
 	lastMu      sync.Mutex
+	cadence     iosFrameCadence
 	lastSurface uintptr
 	lastW       int
 	lastH       int
@@ -352,6 +353,9 @@ func (r *iosRenderer) setLastSurface(surf uintptr, w, h int) {
 		purego.SyscallN(iosGL.symCFRetain, surf)
 	}
 	r.lastMu.Lock()
+	if surf != 0 {
+		r.cadence.presented(time.Now())
+	}
 	old := r.lastSurface
 	r.lastSurface = surf
 	r.lastW = w
@@ -360,6 +364,13 @@ func (r *iosRenderer) setLastSurface(surf uintptr, w, h int) {
 	if old != 0 {
 		purego.SyscallN(iosGL.symCFRelease, old)
 	}
+}
+
+func (r *iosRenderer) needsWindowFrame() bool {
+	r.lastMu.Lock()
+	until := r.cadence.until
+	r.lastMu.Unlock()
+	return time.Now().Before(until)
 }
 
 // ReadLastSurfaceRGBA reads the latest fence-synced IOSurface directly from
@@ -559,8 +570,8 @@ func (r *iosRenderer) run(ready chan<- error) {
 		syncIOSRenderedFrame()
 
 		purego.SyscallN(iosGL.symCFRetain, slot.surface)
-		r.tex.Present(slot.surface)
 		r.setLastSurface(slot.surface, w, h)
+		r.tex.Present(slot.surface)
 		r.renderedGen.Store(gen)
 		return true
 	}, nil)

@@ -1,0 +1,194 @@
+diff --git a/internal/frameprobe/probe.go b/internal/frameprobe/probe.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..330b29118a7962cec63db30301a88ae5705e1a94
+--- /dev/null
++++ b/internal/frameprobe/probe.go
+@@ -0,0 +1,44 @@
++// Package frameprobe collects counters for a single-window playback test.
++package frameprobe
++
++import (
++	"log"
++	"sync/atomic"
++	"time"
++)
++
++var Published, Imported, Submitted, Presented, NoTime atomic.Uint64
++
++// Sample runs on the UI thread, when Texture.Frame samples a nonempty source.
++var start time.Time
++var previous [5]uint64
++var fresh, skipped, repeated uint64
++
++func Sample(gap uint64) {
++	now := time.Now()
++	if start.IsZero() {
++		start = now
++		previous = totals()
++		return
++	}
++	if gap == 0 {
++		repeated++
++	} else {
++		fresh++
++		skipped += gap - 1
++	}
++	dt := now.Sub(start)
++	if dt < 5*time.Second {
++		return
++	}
++	curr := totals()
++	log.Printf("FRAMEPROBE texture wall_ms=%d dt_ms=%.1f published=%d fresh=%d skipped=%d repeat=%d imported=%d submitted=%d presented=%d no_time=%d",
++		now.UnixMilli(), float64(dt)/float64(time.Millisecond), curr[0]-previous[0], fresh, skipped, repeated,
++		curr[1]-previous[1], curr[2]-previous[2], curr[3]-previous[3], curr[4]-previous[4])
++	start, previous = now, curr
++	fresh, skipped, repeated = 0, 0, 0
++}
++
++func totals() [5]uint64 {
++	return [5]uint64{Published.Load(), Imported.Load(), Submitted.Load(), Presented.Load(), NoTime.Load()}
++}
+diff --git a/internal/gpu/metal/metal.go b/internal/gpu/metal/metal.go
+index 9211c517338fb0ce3aa3a1149617d815df11b2b7..3c0f135e092475a010015ab2b7e5299fdc3239ba 100644
+--- a/internal/gpu/metal/metal.go
++++ b/internal/gpu/metal/metal.go
+@@ -26,6 +26,7 @@ import (
+ 	"github.com/ebitengine/purego"
+ 	"github.com/ebitengine/purego/objc"
+ 
++	"github.com/egoist/mygo/internal/frameprobe"
+ 	"github.com/egoist/mygo/internal/gpu"
+ 	"github.com/egoist/mygo/internal/pacing"
+ 	"github.com/egoist/mygo/internal/scene"
+@@ -1763,6 +1764,28 @@ func or(a, b id) id {
+ 	return b
+ }
+ 
++// One process-lifetime block shared by all probe frames. Metal owns its own
++// reference during each callback; no drawable is retained by the probe.
++var probePresented = sync.OnceValue(func() objc.Block {
++	var presentedTime func(id, objc.SEL) float64
++	purego.RegisterFunc(&presentedTime, msgSend)
++	stamp := sel("presentedTime")
++	return objc.NewBlock(func(_ objc.Block, drawable objc.ID) {
++		if presentedTime(uintptr(drawable), stamp) > 0 {
++			frameprobe.Presented.Add(1)
++		} else {
++			frameprobe.NoTime.Add(1)
++		}
++	})
++})
++
++func probeDrawable(drawable id) {
++	if runtime.GOOS == "ios" {
++		send(drawable, "addPresentedHandler:", uintptr(probePresented()))
++		frameprobe.Submitted.Add(1)
++	}
++}
++
+ // TimedOut reports whether the frame that failed did so because the GPU did
+ // not finish it in time, rather than the device going away: the driver is
+ // wedged, so a frame submitted now would wait the timeout through again,
+@@ -1880,6 +1903,7 @@ func (r *Renderer) render(s *scene.Scene) error {
+ 		send(cb, "waitUntilScheduled")
+ 		send(drawable, "present")
+ 	} else {
++		probeDrawable(drawable)
+ 		send(cb, "presentDrawable:", drawable)
+ 		send(cb, "commit")
+ 		// The next frame's drawable, while this one is shown.
+diff --git a/internal/gpu/metal/present.go b/internal/gpu/metal/present.go
+index 006e8a19974a991c7ca27823aad080c39a54ff5f..ed829973dc6ef47650d14fa358e6b2fd1de00345 100644
+--- a/internal/gpu/metal/present.go
++++ b/internal/gpu/metal/present.go
+@@ -254,6 +254,7 @@ func (r *Renderer) finishPending(prefetch bool) error {
+ 		release(&p.cb)
+ 		return err
+ 	}
++	probeDrawable(drawable)
+ 	send(p.cb, "presentDrawable:", drawable)
+ 	send(p.cb, "commit")
+ 	if prefetch {
+diff --git a/internal/mobile/ios/Sources/MyGoHost/SurfaceWindow.swift b/internal/mobile/ios/Sources/MyGoHost/SurfaceWindow.swift
+index 594ac05446df0f7e32b6e09a0f565a435e662131..6547485b2e79b8153d19732d84e8ad1a8639f315 100644
+--- a/internal/mobile/ios/Sources/MyGoHost/SurfaceWindow.swift
++++ b/internal/mobile/ios/Sources/MyGoHost/SurfaceWindow.swift
+@@ -138,12 +138,37 @@ final class SurfaceWindow: HostWindow, UITextInput, UIPointerInteractionDelegate
+     /// Has the link tick fps times a second while frames follow each other,
+     /// or at the display's rate for 0: a ProMotion display then refreshes as
+     /// often, and a drawing asking for fewer frames wakes the app no more.
++    private var probeStart: CFTimeInterval?
++    private var probeTicks = 0, probeSet60 = 0, probeSetAuto = 0
++    private var probeLongGaps = 0, probeMaxGap: CFTimeInterval = 0
++    private var probeLastTick: CFTimeInterval?
++
+     func setFrameRate(_ fps: Double) {
++        if fps == 60 { probeSet60 += 1 }
++        if fps == 0 { probeSetAuto += 1 }
+         let f = Float(fps)
+         link?.preferredFrameRateRange = fps > 0 ? CAFrameRateRange(minimum: f, maximum: f, preferred: f) : SurfaceWindow.displayRate
+     }
+ 
+     @objc private func tick() {
++        let now = CACurrentMediaTime()
++        if let last = probeLastTick {
++            let gap = now - last
++            probeMaxGap = max(probeMaxGap, gap)
++            if gap >= 0.025 { probeLongGaps += 1 }
++            probeTicks += 1
++        }
++        probeLastTick = now
++        if let start = probeStart, now - start >= 5 {
++            let targetMS = link.map { ($0.targetTimestamp - $0.timestamp) * 1000 } ?? 0
++            NSLog("FRAMEPROBE link window=%d wall_ms=%.0f dt_ms=%.1f ticks=%d gaps_ge25ms=%d max_gap_ms=%.1f set60=%d set_auto=%d last_target_ms=%.2f",
++                  id, Date().timeIntervalSince1970 * 1000, (now-start)*1000, probeTicks, probeLongGaps,
++                  probeMaxGap*1000, probeSet60, probeSetAuto, targetMS)
++            probeTicks = 0; probeLongGaps = 0; probeMaxGap = 0
++            probeSet60 = 0; probeSetAuto = 0; probeStart = now
++        } else if probeStart == nil {
++            probeStart = now
++        }
+         // One frame per request: Go asks again while it animates.
+         link?.isPaused = true
+         Go.send(Event.frame(id: id))
+diff --git a/internal/texture/texture.go b/internal/texture/texture.go
+index bcbc6bfc5743a49c09c2ca092d75e8d2cb4598d3..8cae73842c335aa71f5577b1a3936e494ac080e1 100644
+--- a/internal/texture/texture.go
++++ b/internal/texture/texture.go
+@@ -10,6 +10,7 @@ import (
+ 	"sync/atomic"
+ 	"weak"
+ 
++	"github.com/egoist/mygo/internal/frameprobe"
+ 	"github.com/egoist/mygo/internal/imagesrc"
+ 	"github.com/egoist/mygo/internal/scene"
+ )
+@@ -101,6 +102,7 @@ func (t *Texture) Present(surface uintptr) {
+ 	old := s.pending
+ 	s.pending, s.w, s.h = surface, w, h
+ 	s.seq++
++	frameprobe.Published.Add(1)
+ 	watch := make([]func(), 0, len(s.watch))
+ 	for key, w := range s.watch {
+ 		if s.seq-w.seen > staleAfter {
+@@ -144,6 +146,7 @@ func (t *Texture) Frame(key any, invalidate func()) *scene.Image {
+ 	if surface == 0 {
+ 		return nil
+ 	}
++	frameprobe.Sample(seq - s.shownSeq)
+ 	if s.img == nil {
+ 		s.img = scene.NewImageRGBA(w, h, nil)
+ 		// The CPU renderer reads the surface's pixels; GPU renderers wrap
+@@ -170,7 +173,11 @@ func (s *state) GPUTexture(api scene.GPUAPI, device uintptr) uintptr {
+ 	if api != scene.Metal || s.img == nil {
+ 		return 0
+ 	}
+-	return metalTexture(device, s.shown, s.img.W, s.img.H)
++	res := metalTexture(device, s.shown, s.img.W, s.img.H)
++	if res != 0 {
++		frameprobe.Imported.Add(1)
++	}
++	return res
+ }
+ 
+ func (s *state) release() {

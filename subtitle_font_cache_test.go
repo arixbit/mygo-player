@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type subtitleFontTransport func(*http.Request) (*http.Response, error)
@@ -48,7 +49,7 @@ func TestSubtitleFontCacheConcurrentAndOffline(t *testing.T) {
 	errs := make(chan error, 4)
 	for range cap(errs) {
 		go func() {
-			dir, family, err := installSubtitleFont(t.Context(), cache, client, assets)
+			dir, family, err := installSubtitleFont(t.Context(), cache, client, assets, nil)
 			if err == nil && (dir != filepath.Join(cache, "noto-sans-sc-2.004", "fonts") || family != subtitleFontFamily) {
 				err = fmt.Errorf("unexpected result %q, %q", dir, family)
 			}
@@ -66,7 +67,7 @@ func TestSubtitleFontCacheConcurrentAndOffline(t *testing.T) {
 	offline := &http.Client{Transport: subtitleFontTransport(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("offline")
 	})}
-	if _, _, err := installSubtitleFont(t.Context(), cache, offline, assets); err != nil {
+	if _, _, err := installSubtitleFont(t.Context(), cache, offline, assets, nil); err != nil {
 		t.Fatal(err)
 	}
 	root, err := subtitleFontRoot(cache)
@@ -127,8 +128,22 @@ func TestSubtitleFontCacheFailureAndRetry(t *testing.T) {
 				}
 				return testFontResponse(font.path), nil
 			})}
-			if dir, _, err := installSubtitleFont(ctx, cache, client, assets); err == nil || dir != "" {
+			trace := &subtitleFontTrace{id: 1, started: time.Now()}
+			dir, _, err := installSubtitleFont(ctx, cache, client, assets, trace)
+			if err == nil || dir != "" {
 				t.Fatalf("failed download exposed dir=%q err=%v", dir, err)
+			}
+			line := trace.complete(err)
+			for _, field := range []string{"attempt=1", "license=downloaded license_ms=", "font=failed font_ms=", "font_bytes="} {
+				if !strings.Contains(line.text, field) {
+					t.Errorf("missing %q: %s", field, line.text)
+				}
+			}
+			if failure == "status" {
+				if line.level != "error" || !strings.Contains(line.text, "result=failed") || !strings.Contains(line.text, "reason=http-403") {
+					t.Fatalf("HTTP failure log: %+v", line)
+				}
+				t.Log(line.text)
 			}
 			data, err := os.ReadFile(dest)
 			if err != nil || string(data) != corrupt {
@@ -137,8 +152,18 @@ func TestSubtitleFontCacheFailureAndRetry(t *testing.T) {
 			if files, err := filepath.Glob(filepath.Join(root, ".download-*")); err != nil || len(files) != 0 {
 				t.Fatalf("partial cache files: %v, %v", files, err)
 			}
-			if _, _, err := installSubtitleFont(t.Context(), cache, client, assets); err != nil {
+			trace = &subtitleFontTrace{id: 2, started: time.Now(), confirmed: true}
+			if _, _, err := installSubtitleFont(t.Context(), cache, client, assets, trace); err != nil {
 				t.Fatal(err)
+			}
+			line = trace.complete(nil)
+			for _, field := range []string{"attempt=2 confirmed=true result=ready", "license=cached license_ms=", "font=downloaded font_ms=", fmt.Sprintf("font_bytes=%d", font.size)} {
+				if !strings.Contains(line.text, field) {
+					t.Errorf("missing %q: %s", field, line.text)
+				}
+			}
+			if failure == "status" {
+				t.Log(line.text)
 			}
 			if !font.cached(t.Context(), root) || licenseCalls != 1 || fontCalls != 2 {
 				t.Fatalf("retry requests: license=%d font=%d", licenseCalls, fontCalls)

@@ -2,7 +2,7 @@ package player
 
 import (
 	"math"
-	"runtime"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -37,15 +37,15 @@ func View(c *ui.Context, p *Player) ui.Element {
 		return ui.NativeView(c, nv).Background(ui.RGB(0, 0, 0))
 	}
 
+	paced, _ := p.renderer.(interface{ needsWindowFrame() bool })
 	return ui.Image(c, p.ImageSource()).Fit(ui.Contain).Background(ui.RGB(0, 0, 0)).Draw(func(pt *ui.Painter, r ui.Rect) {
-		if runtime.GOOS == "ios" && p.loadSnap().State == StatePlaying {
-			// Keep iOS ProMotion CADisplayLink pinned to 60 Hz during active video
-			// playback so idle-touch adaptive throttling (120 -> 80 Hz) does not
-			// beat 60 fps frames down to 40 Metal texture imports/sec.
-			pt.AnimationFrameRate(60)
-		}
 		if r.W <= 0 || r.H <= 0 {
 			return
+		}
+		if paced != nil && !p.closing.Load() && p.loadSnap().State == StatePlaying && paced.needsWindowFrame() {
+			// A painter-only animation replays Draw without sampling ui.Image's
+			// texture. A full window frame takes the newest IOSurface.
+			c.AnimationFrame()
 		}
 		scale := float64(pt.Scale())
 		if scale <= 0 {
@@ -60,4 +60,20 @@ func View(c *ui.Context, p *Player) ui.Element {
 			p.SetRenderSize(pw, ph)
 		}
 	})
+}
+
+// iosFrameCadence uses actual surface submissions, including for HLS streams
+// without a declared frame rate. The renderer protects it with lastMu.
+type iosFrameCadence struct {
+	last, until time.Time
+}
+
+func (f *iosFrameCadence) presented(now time.Time) {
+	// Recognize 50/60 fps with a little scheduling jitter. Allow one late
+	// surface, then let the next Present wake the window if the stream stalls.
+	const interval = time.Second / 45
+	if !f.last.IsZero() && now.Sub(f.last) <= interval {
+		f.until = now.Add(2 * interval)
+	}
+	f.last = now
 }

@@ -55,7 +55,7 @@ func TestMissingSubtitleFontWorkflow(t *testing.T) {
 	var attempts atomic.Int32
 	var retryStarted chan context.Context
 	var finishRetry chan struct{}
-	load := func(ctx context.Context, confirmed bool) (string, string, error) {
+	load := func(ctx context.Context, confirmed bool, _ *subtitleFontTrace) (string, string, error) {
 		switch attempts.Add(1) {
 		case 1:
 			if confirmed {
