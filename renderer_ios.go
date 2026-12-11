@@ -272,7 +272,7 @@ func initIOSGL() error {
 		iosGL.symIOSurfaceIncUse = sym(io, "IOSurfaceIncrementUseCount")
 		iosGL.symIOSurfaceDecUse = sym(io, "IOSurfaceDecrementUseCount")
 
-		if iosGL.symGLFinish == 0 || iosGL.symCFRetain == 0 || iosGL.symCFRelease == 0 || iosGL.symIOSurfaceIsInUse == 0 {
+		if iosGL.symGLFinish == 0 || iosGL.symCFRetain == 0 || iosGL.symCFRelease == 0 || iosGL.symIOSurfaceIsInUse == 0 || iosGL.symIOSurfaceIncUse == 0 || iosGL.symIOSurfaceDecUse == 0 {
 			iosGL.err = fmt.Errorf("player: missing required iOS OpenGLES/IOSurface symbols")
 			return
 		}
@@ -296,13 +296,17 @@ func initIOSGL() error {
 }
 
 type iosRenderer struct {
-	client *mpv.Client
-	tex    *native.Texture
+	client    *mpv.Client
+	tex       *native.Texture
+	viewImage ui.ImageSource
 
 	renderWorker
 
 	renderMu  sync.Mutex  // held around GLES render + fence sync so SetBackground(true) drains synchronously
 	suspended atomic.Bool // true while app is in background; blocks all GLES submissions
+
+	deliveryMu sync.Mutex // serializes texture publication with timeline and size changes
+	delivery   iosFrameDelivery
 
 	lastMu      sync.Mutex
 	cadence     iosFrameCadence
@@ -320,6 +324,7 @@ func (r *iosRenderer) SetBackground(bg bool) {
 	if bg {
 		r.suspended.Store(true)
 		r.renderMu.Lock()
+		r.MarkSurfaceDirty()
 		r.renderMu.Unlock()
 		return
 	}
@@ -328,29 +333,33 @@ func (r *iosRenderer) SetBackground(bg bool) {
 }
 
 func (r *iosRenderer) MarkSurfaceDirty() {
+	r.deliveryMu.Lock()
 	r.dirtyGen.Add(1)
+	r.delivery.reset()
+	r.deliveryMu.Unlock()
 }
 
 func (r *iosRenderer) SetViewportSize(w, h int) {
 	if r.renderWorker.setSize(&r.viewport, w, h) {
-		r.dirtyGen.Add(1)
+		r.MarkSurfaceDirty()
 	}
 }
 
 func (r *iosRenderer) SetVideoSize(w, h int) {
 	if r.renderWorker.setSize(&r.video, w, h) {
-		r.dirtyGen.Add(1)
+		r.MarkSurfaceDirty()
 	}
 }
 
 func (r *iosRenderer) RequestRedraw() {
-	r.dirtyGen.Add(1)
+	r.MarkSurfaceDirty()
 	r.renderWorker.RequestRedraw()
 }
 
 func (r *iosRenderer) setLastSurface(surf uintptr, w, h int) {
 	if surf != 0 {
 		purego.SyscallN(iosGL.symCFRetain, surf)
+		purego.SyscallN(iosGL.symIOSurfaceIncUse, surf)
 	}
 	r.lastMu.Lock()
 	if surf != 0 {
@@ -362,8 +371,57 @@ func (r *iosRenderer) setLastSurface(surf uintptr, w, h int) {
 	r.lastH = h
 	r.lastMu.Unlock()
 	if old != 0 {
+		purego.SyscallN(iosGL.symIOSurfaceDecUse, old)
 		purego.SyscallN(iosGL.symCFRelease, old)
 	}
+}
+
+// submitSurface runs with deliveryMu held. setLastSurface has already pinned
+// surface for the screenshot reader and for a possible deferred presentation.
+func (r *iosRenderer) submitSurface(surface uintptr, target int64, ordinary bool) {
+	now := time.Now()
+	if !r.delivery.offer(now, surface, target, ordinary) {
+		r.presentSurface(surface)
+		return
+	}
+	serial := r.delivery.serial
+	release := func() { r.releasePending(serial) }
+	if r.delivery.observingView(now) {
+		// View releases the successor after it takes this texture. A separate
+		// display link can fire before the window actually samples it. Bound
+		// the wait if the window leaves the screen during this pair.
+		time.AfterFunc(20*time.Millisecond, release)
+	} else {
+		// A caller drawing the public native.Texture directly has no sample hook.
+		iosgl.AfterDisplayFrame(release)
+	}
+}
+
+// didSampleSurface runs under deliveryMu when View has taken the current
+// texture. Publish a waiting successor after this paint has encoded its scene.
+func (r *iosRenderer) didSampleSurface() {
+	r.delivery.lastSample = time.Now()
+	if r.delivery.sampled {
+		return
+	}
+	r.delivery.sampled = true
+	if r.delivery.pending != 0 {
+		serial := r.delivery.serial
+		iosgl.AfterCurrentFrame(func() { r.releasePending(serial) })
+	}
+}
+
+func (r *iosRenderer) releasePending(serial uint64) {
+	r.deliveryMu.Lock()
+	defer r.deliveryMu.Unlock()
+	if held := r.delivery.take(serial); held != 0 && !r.suspended.Load() {
+		r.presentSurface(held)
+	}
+}
+
+func (r *iosRenderer) presentSurface(surface uintptr) {
+	purego.SyscallN(iosGL.symCFRetain, surface)
+	r.tex.Present(surface) // transfers the retain to native.Texture
 }
 
 func (r *iosRenderer) needsWindowFrame() bool {
@@ -434,6 +492,7 @@ func newRenderer(client *mpv.Client, _ func()) (*native.Texture, frameRenderer, 
 	}
 	tex := native.NewTexture()
 	r := &iosRenderer{client: client, tex: tex}
+	r.viewImage = newSampledTexture(r, tex, tex.Frame)
 	if err := r.start(false, r.run); err != nil {
 		return nil, nil, err
 	}
@@ -447,6 +506,8 @@ func (r *iosRenderer) FrameSize() (int, int) {
 	w, h := r.tex.Size()
 	return int(w), int(h)
 }
+
+func (r *iosRenderer) windowImageSource() ui.ImageSource { return r.viewImage }
 
 func (r *iosRenderer) ImageSource() ui.ImageSource {
 	return r.tex
@@ -499,33 +560,28 @@ func (r *iosRenderer) run(ready chan<- error) {
 
 	pool := newSurfacePool(
 		func(w, h int) (*surfaceSlot, error) {
-			slot, rc := texCache.NewSlot(w, h)
+			surface, rc := iosgl.NewSurface(w, h)
 			if rc != 0 {
-				return nil, fmt.Errorf("player: iOS IOSurface/FBO slot(%dx%d) failed (%d)", w, h, rc)
+				return nil, fmt.Errorf("player: iOS IOSurface(%dx%d) failed (%d)", w, h, rc)
 			}
-			return &surfaceSlot{
-				surface:     slot.Surface,
-				pixelBuffer: slot.PixelBuffer,
-				cvTexture:   slot.CVTexture,
-				tex:         slot.Texture,
-				fbo:         slot.FBO,
-			}, nil
+			return &surfaceSlot{surface: surface}, nil
 		},
-		func(s *surfaceSlot) {
-			if s == nil {
-				return
-			}
-			iosgl.DestroySlot(s.surface, s.pixelBuffer, s.cvTexture, s.fbo)
-			s.surface, s.pixelBuffer, s.cvTexture, s.tex, s.fbo = 0, 0, 0, 0, 0
-			texCache.Flush()
-		},
+		func(s *surfaceSlot) { iosgl.ReleaseSurface(s.surface) },
 		func(s *surfaceSlot) bool {
 			res, _, _ := purego.SyscallN(iosGL.symIOSurfaceIsInUse, s.surface)
 			return uint8(res) != 0
 		},
 	)
+	pool.requireFreeSlot = true
+	var retry *time.Timer
 	defer func() {
+		if retry != nil {
+			retry.Stop()
+		}
+		r.deliveryMu.Lock()
+		r.delivery.reset()
 		r.setLastSurface(0, 0, 0)
+		r.deliveryMu.Unlock()
 		rctx.Free()
 		pool.destroyAll()
 		texCache.Flush()
@@ -556,22 +612,46 @@ func (r *iosRenderer) run(ready chan<- error) {
 			return false
 		}
 
+		if slot == nil {
+			// A display reader can still own every slot. Retry without
+			// blocking a background transition or losing a paused redraw.
+			r.forceRedraw.Store(true)
+			if retry == nil {
+				retry = time.AfterFunc(4*time.Millisecond, r.signalWake)
+			} else {
+				retry.Reset(4 * time.Millisecond)
+			}
+			return false
+		}
+		binding, rc := texCache.BindSurface(slot.surface, w, h)
+		if rc != 0 {
+			return false
+		}
+
 		fbo = mpv.OpenGLFBO{
-			FBO:            int32(slot.fbo),
+			FBO:            int32(binding.FBO),
 			W:              int32(w),
 			H:              int32(h),
 			InternalFormat: int32(glRGBA8),
 		}
 		flipY = 0
-		if err := rctx.Render(renderParams[:]); err != nil {
+		flags, target, ok := rctx.NextFrameInfo()
+		err = rctx.Render(renderParams[:])
+		syncIOSRenderedFrame()
+		texCache.UnbindSurface(binding)
+		if err != nil {
 			return false
 		}
 
-		syncIOSRenderedFrame()
-
-		purego.SyscallN(iosGL.symCFRetain, slot.surface)
+		r.deliveryMu.Lock()
+		defer r.deliveryMu.Unlock()
+		if r.suspended.Load() || r.dirtyGen.Load() != gen || r.targetSize() != (renderSize{w, h}) {
+			r.renderWorker.RequestRedraw()
+			return true // mpv consumed the render, even though the timeline changed
+		}
 		r.setLastSurface(slot.surface, w, h)
-		r.tex.Present(slot.surface)
+		const frameKind = mpv.RenderFramePresent | mpv.RenderFrameRedraw | mpv.RenderFrameRepeat
+		r.submitSurface(slot.surface, target, ok && flags&frameKind == mpv.RenderFramePresent)
 		r.renderedGen.Store(gen)
 		return true
 	}, nil)

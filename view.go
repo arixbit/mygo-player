@@ -38,7 +38,11 @@ func View(c *ui.Context, p *Player) ui.Element {
 	}
 
 	paced, _ := p.renderer.(interface{ needsWindowFrame() bool })
-	return ui.Image(c, p.ImageSource()).Fit(ui.Contain).Background(ui.RGB(0, 0, 0)).Draw(func(pt *ui.Painter, r ui.Rect) {
+	src := p.ImageSource()
+	if sampled, ok := p.renderer.(interface{ windowImageSource() ui.ImageSource }); ok {
+		src = sampled.windowImageSource()
+	}
+	return ui.Image(c, src).Fit(ui.Contain).Background(ui.RGB(0, 0, 0)).Draw(func(pt *ui.Painter, r ui.Rect) {
 		if r.W <= 0 || r.H <= 0 {
 			return
 		}

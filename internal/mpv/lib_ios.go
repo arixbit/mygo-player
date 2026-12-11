@@ -35,4 +35,9 @@ func bindPlatformBareLib(_ string, _ *libFuncs, _ *libSyms) (func(string) uintpt
 	return nil, nil
 }
 
-func postLoadPlatform(_ func(string) uintptr) {}
+// Loaded once, alongside the other render context functions in Load.
+var renderContextGetInfo uintptr
+
+func postLoadPlatform(resolve func(string) uintptr) {
+	renderContextGetInfo = resolve("mpv_render_context_get_info")
+}

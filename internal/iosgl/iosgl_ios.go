@@ -64,26 +64,13 @@ static void mygo_ios_cv_tex_cache_release(uintptr_t cacheRef) {
 	}
 }
 
-// Creates an IOSurface-backed BGRA CVPixelBuffer, binds it to an OpenGL ES
-// texture via CVOpenGLESTextureCache, and attaches it to an FBO.
-// Using C here guarantees exact Apple ARM64/x86_64 ABI stack layout for
-// CVOpenGLESTextureCacheCreateTextureFromImage's 12 parameters.
-static int32_t mygo_ios_create_slot(
-	uintptr_t cacheRef,
-	int32_t width,
-	int32_t height,
-	uintptr_t *surfaceOut,
-	uintptr_t *pixelBufferOut,
-	uintptr_t *cvTexOut,
-	uint32_t *texOut,
-	uint32_t *fboOut
-) {
+static CFDictionaryRef mygo_ios_pixel_buffer_attributes(void) {
 	CFDictionaryRef empty = CFDictionaryCreate(
 		kCFAllocatorDefault, NULL, NULL, 0,
 		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
 	);
 	if (empty == NULL) {
-		return -1;
+		return NULL;
 	}
 	const void *keys[2] = {
 		kCVPixelBufferIOSurfacePropertiesKey,
@@ -98,10 +85,16 @@ static int32_t mygo_ios_create_slot(
 		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
 	);
 	CFRelease(empty);
+	return attrs;
+}
+
+// The pool owns the storage, not a persistent pixel buffer. Core Video marks
+// an IOSurface in use for as long as a pixel buffer wraps it.
+static int32_t mygo_ios_new_surface(int32_t width, int32_t height, uintptr_t *surfaceOut) {
+	CFDictionaryRef attrs = mygo_ios_pixel_buffer_attributes();
 	if (attrs == NULL) {
 		return -2;
 	}
-
 	CVPixelBufferRef pb = NULL;
 	CVReturn rc = CVPixelBufferCreate(
 		kCFAllocatorDefault,
@@ -120,6 +113,32 @@ static int32_t mygo_ios_create_slot(
 	if (surf == NULL) {
 		CVPixelBufferRelease(pb);
 		return -4;
+	}
+
+	CFRetain(surf);
+	CVPixelBufferRelease(pb);
+	*surfaceOut = (uintptr_t)surf;
+	return 0;
+}
+
+static void mygo_ios_release_surface(uintptr_t surfaceRef) {
+	if (surfaceRef != 0) {
+		CFRelease((IOSurfaceRef)(void *)surfaceRef);
+	}
+}
+
+static int32_t mygo_ios_bind_surface(uintptr_t cacheRef, uintptr_t surfaceRef, int32_t width,
+	int32_t height, uintptr_t *pbOut, uintptr_t *cvTexOut, uint32_t *fboOut) {
+	CFDictionaryRef attrs = mygo_ios_pixel_buffer_attributes();
+	if (attrs == NULL) {
+		return -2;
+	}
+	CVPixelBufferRef pb = NULL;
+	CVReturn rc = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault,
+		(IOSurfaceRef)(void *)surfaceRef, attrs, &pb);
+	CFRelease(attrs);
+	if (rc != kCVReturnSuccess || pb == NULL) {
+		return (int32_t)(rc != 0 ? rc : -3);
 	}
 
 	CVOpenGLESTextureRef cvTex = NULL;
@@ -164,16 +183,13 @@ static int32_t mygo_ios_create_slot(
 		return -6;
 	}
 
-	CFRetain(surf);
-	*surfaceOut = (uintptr_t)surf;
-	*pixelBufferOut = (uintptr_t)pb;
+	*pbOut = (uintptr_t)pb;
 	*cvTexOut = (uintptr_t)cvTex;
-	*texOut = (uint32_t)tex;
 	*fboOut = (uint32_t)fbo;
 	return 0;
 }
 
-static void mygo_ios_destroy_slot(uintptr_t surfaceRef, uintptr_t pbRef, uintptr_t cvTexRef, uint32_t fbo) {
+static void mygo_ios_unbind_surface(uintptr_t cacheRef, uintptr_t pbRef, uintptr_t cvTexRef, uint32_t fbo) {
 	if (fbo != 0) {
 		GLuint id = (GLuint)fbo;
 		glDeleteFramebuffers(1, &id);
@@ -184,9 +200,7 @@ static void mygo_ios_destroy_slot(uintptr_t surfaceRef, uintptr_t pbRef, uintptr
 	if (pbRef != 0) {
 		CVPixelBufferRelease((CVPixelBufferRef)(void *)pbRef);
 	}
-	if (surfaceRef != 0) {
-		CFRelease((CFTypeRef)(void *)surfaceRef);
-	}
+	mygo_ios_cv_tex_cache_flush(cacheRef);
 }
 
 static int mygo_ios_copy_font_path(CTFontRef font, char *buf, size_t bufLen) {
@@ -271,20 +285,34 @@ func (c TextureCache) Release() {
 	C.mygo_ios_cv_tex_cache_release(C.uintptr_t(c))
 }
 
-type Slot struct {
-	Surface, PixelBuffer, CVTexture uintptr
-	Texture, FBO                    uint32
+// NewSurface returns an IOSurface owned by the pool. ReleaseSurface drops that reference.
+func NewSurface(w, h int) (uintptr, int32) {
+	var surface C.uintptr_t
+	rc := C.mygo_ios_new_surface(C.int32_t(w), C.int32_t(h), &surface)
+	return uintptr(surface), int32(rc)
 }
 
-func (c TextureCache) NewSlot(w, h int) (Slot, int32) {
-	var surf, pb, cvTex C.uintptr_t
-	var tex, fbo C.uint32_t
-	rc := C.mygo_ios_create_slot(C.uintptr_t(c), C.int32_t(w), C.int32_t(h), &surf, &pb, &cvTex, &tex, &fbo)
-	return Slot{uintptr(surf), uintptr(pb), uintptr(cvTex), uint32(tex), uint32(fbo)}, int32(rc)
+func ReleaseSurface(surface uintptr) {
+	C.mygo_ios_release_surface(C.uintptr_t(surface))
 }
 
-func DestroySlot(surface, pixelBuffer, cvTexture uintptr, fbo uint32) {
-	C.mygo_ios_destroy_slot(C.uintptr_t(surface), C.uintptr_t(pixelBuffer), C.uintptr_t(cvTexture), C.uint32_t(fbo))
+// Binding holds the GLES and Core Video views of a pool surface for one render.
+type Binding struct {
+	FBO                    uint32
+	pixelBuffer, cvTexture uintptr
+}
+
+func (c TextureCache) BindSurface(surface uintptr, w, h int) (Binding, int32) {
+	var pb, tex C.uintptr_t
+	var fbo C.uint32_t
+	rc := C.mygo_ios_bind_surface(C.uintptr_t(c), C.uintptr_t(surface), C.int32_t(w), C.int32_t(h), &pb, &tex, &fbo)
+	return Binding{FBO: uint32(fbo), pixelBuffer: uintptr(pb), cvTexture: uintptr(tex)}, int32(rc)
+}
+
+// UnbindSurface releases producer references after the GLES fence has completed.
+// IOSurfaceIsInUse can then distinguish a reader from the producer itself.
+func (c TextureCache) UnbindSurface(b Binding) {
+	C.mygo_ios_unbind_surface(C.uintptr_t(c), C.uintptr_t(b.pixelBuffer), C.uintptr_t(b.cvTexture), C.uint32_t(b.FBO))
 }
 
 // ResolveFontPath queries public CoreText for the on-disk file path of a named

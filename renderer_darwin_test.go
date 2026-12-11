@@ -7,6 +7,37 @@ import (
 	"time"
 )
 
+func TestSurfacePoolRequiresFreeSlot(t *testing.T) {
+	busy := map[*surfaceSlot]bool{}
+	pool := newSurfacePool(
+		func(w, h int) (*surfaceSlot, error) { return &surfaceSlot{}, nil },
+		func(*surfaceSlot) {},
+		func(s *surfaceSlot) bool { return busy[s] },
+	)
+	pool.requireFreeSlot = true
+	start := time.Now()
+	for _, phase := range []struct {
+		now time.Time
+		cap int
+	}{{start, transientPoolCap + 1}, {start.Add(time.Second), surfacePoolCap + 1}} {
+		for len(busy) < phase.cap {
+			slot, err := pool.acquire(1280, 720, phase.now)
+			if err != nil || slot == nil || busy[slot] {
+				t.Fatalf("expected an unused slot, got %p, err=%v", slot, err)
+			}
+			busy[slot] = true
+		}
+		if s, err := pool.acquire(1280, 720, phase.now); s != nil || err != nil {
+			t.Fatalf("exhausted pool returned %p, err=%v", s, err)
+		}
+	}
+	released := pool.active[0]
+	delete(busy, released)
+	if s, err := pool.acquire(1280, 720, start.Add(time.Second)); s != released || err != nil {
+		t.Fatalf("expected released slot %p, got %p, err=%v", released, s, err)
+	}
+}
+
 func TestDarwinSurfacePoolStandbyReuseAndResizeBurstCap(t *testing.T) {
 	var created, destroyed int
 	inUse := map[*surfaceSlot]bool{}

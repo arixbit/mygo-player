@@ -5,8 +5,7 @@ package player
 import "time"
 
 const (
-	// native.Texture retains pending + shown + 3 in-flight surfaces (= 5 max),
-	// so 6 slots guarantees a free IOSurfaceIsInUse == 0 slot in steady state.
+	// Leave room for pending, shown, three in-flight surfaces, and a writer.
 	surfacePoolCap = 6
 	// During rapid live window resizing, keep transient allocations small so
 	// intermediate pixel sizes do not churn 6 IOSurfaces/FBOs per drag frame.
@@ -17,11 +16,9 @@ const (
 )
 
 type surfaceSlot struct {
-	surface     uintptr
-	pixelBuffer uintptr // iOS CVPixelBufferRef backing surface (0 on macOS)
-	cvTexture   uintptr // iOS CVOpenGLESTextureRef (0 on macOS)
-	tex         uint32
-	fbo         uint32
+	surface uintptr
+	tex     uint32 // Persistent GL texture and FBO on macOS.
+	fbo     uint32
 }
 
 // surfacePool manages IOSurface+FBO slots for macOS and iOS GPU renderers,
@@ -31,6 +28,9 @@ type surfacePool struct {
 	create  func(w, h int) (*surfaceSlot, error)
 	destroy func(*surfaceSlot)
 	inUse   func(*surfaceSlot) bool
+	// iOS may hold one additional frame until the next display tick. Let
+	// its render worker retry if all slots are busy, even during a resize.
+	requireFreeSlot bool
 
 	activeW, activeH   int
 	active             []*surfaceSlot
@@ -75,6 +75,9 @@ func (p *surfacePool) acquire(w, h int, now time.Time) (*surfaceSlot, error) {
 	if !p.lastResize.IsZero() && now.Sub(p.lastResize) < resizeBurstWindow {
 		capLimit = transientPoolCap
 	}
+	if p.requireFreeSlot {
+		capLimit++
+	}
 	if len(p.active) < capLimit {
 		s, err := p.create(w, h)
 		if err != nil {
@@ -84,6 +87,9 @@ func (p *surfacePool) acquire(w, h int, now time.Time) (*surfaceSlot, error) {
 		return s, nil
 	}
 
+	if p.requireFreeSlot {
+		return nil, nil
+	}
 	s := p.active[p.rrIdx%len(p.active)]
 	p.rrIdx++
 	return s, nil
