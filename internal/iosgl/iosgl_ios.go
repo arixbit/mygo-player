@@ -17,6 +17,7 @@ package iosgl
 #include <OpenGLES/EAGLIOSurface.h>
 #include <OpenGLES/ES3/gl.h>
 #include <OpenGLES/ES3/glext.h>
+#include <TargetConditionals.h>
 
 static uintptr_t mygo_ios_eagl_create(void) {
 	EAGLContext *ctx = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES3];
@@ -114,6 +115,13 @@ static GLuint mygo_ios_framebuffer(GLenum target, GLuint tex) {
 // CVPixelBuffer (and its IOSurface use count) alive. Fall back to transient
 // Core Video bindings if the driver cannot leave the surface recyclable.
 static GLuint mygo_ios_surface_texture(IOSurfaceRef surface, int32_t width, int32_t height, GLuint *texOut) {
+#if TARGET_OS_SIMULATOR
+	(void)surface;
+	(void)width;
+	(void)height;
+	(void)texOut;
+	return 0;
+#else
 	GLuint tex = 0;
 	glGenTextures(1, &tex);
 	if (!tex) {
@@ -132,6 +140,7 @@ static GLuint mygo_ios_surface_texture(IOSurfaceRef surface, int32_t width, int3
 	}
 	*texOut = tex;
 	return fbo;
+#endif
 }
 
 // The pool owns the storage, not a persistent pixel buffer. Core Video marks
