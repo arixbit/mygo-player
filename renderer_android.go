@@ -80,6 +80,10 @@ func defaultVOOptions() [][2]string {
 		{"gpu-api", "opengl"},
 		{"opengl-es", "yes"},
 		{"hwdec-codecs", "all"},
+		// Decode ahead so a slow MediaCodec dequeue needn't stall presentation.
+		// Keep the queue small because each frame holds a decoder output buffer.
+		{"vd-queue-enable", "yes"},
+		{"vd-queue-max-samples", "2"},
 		// Mobile tile GPUs (Adreno/Mali) avoid expensive 16-bit float FBO
 		// bandwidth and dithering passes by rendering directly in 8-bit RGBA.
 		{"fbo-format", "rgba8"},
