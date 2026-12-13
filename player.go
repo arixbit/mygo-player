@@ -181,6 +181,7 @@ type Player struct {
 	configuredHWDec HWDecMode       // guarded by cmdMu; initial or SetHWDec mode
 	bgDesired       atomic.Bool     // true while app is suspended in background
 	needsHWDecReset atomic.Bool     // forces hardware decoder reinit on foreground resume
+	iosSeekQueued   atomic.Bool     // a user seek has not yet reached mpv's play loop
 	hwdecSuspended  bool            // guarded by cmdMu; true when hwdec was temporarily set to "no"
 	savedHWDec      string          // guarded by cmdMu; hwdec mode to restore on foreground resume
 	lastTarget      string          // guarded by cmdMu; reloaded by Play after keep-open=no EOF
@@ -692,6 +693,7 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 
 // resetMediaLocked clears every per-file Snapshot field. Caller holds p.mu.
 func (p *Player) resetMediaLocked() {
+	p.iosSeekQueued.Store(false)
 	p.snap.EOF = false
 	p.snap.Position = 0
 	p.snap.Duration = 0
@@ -1141,27 +1143,128 @@ func (p *Player) SetReferrer(ref string) error {
 
 // SetHWDec dynamically updates the hardware decoding mode (e.g. HWDecAutoSafe,
 // HWDecAutoCopy, HWDecVideoToolbox, HWDecD3D11VACopy, HWDecNone).
+// On iOS, switching during playback requires a seekable source or a cached
+// playback position. Otherwise it returns an error wrapping errors.ErrUnsupported.
 func (p *Player) SetHWDec(mode HWDecMode) error {
 	if mode == "" {
 		mode = defaultHWDec()
 	}
 	return p.withCommand(func() error {
-		p.configuredHWDec = mode
 		if p.hwdecSuspended {
 			if mode == HWDecNone {
 				p.hwdecSuspended = false
 				p.savedHWDec = ""
 				p.needsHWDecReset.Store(false)
 			} else {
+				p.configuredHWDec = mode
 				p.savedHWDec = string(mode)
 				return nil
 			}
 		}
-		p.markVisualDirty()
-		p.statsMetaGen.Add(1)
-		p.ssCache = screenshotCache{}
-		return p.client.SetPropertyString("hwdec", string(mode))
+		if runtime.GOOS == "ios" && !p.bgDesired.Load() {
+			return p.switchIOSHWDecLocked(mode)
+		}
+		return p.applyHWDecLocked(mode)
 	})
+}
+
+func (p *Player) applyHWDecLocked(mode HWDecMode) error {
+	p.markVisualDirty()
+	p.statsMetaGen.Add(1)
+	p.ssCache = screenshotCache{}
+	if err := p.client.SetPropertyString("hwdec", string(mode)); err != nil {
+		return err
+	}
+	p.configuredHWDec = mode
+	return nil
+}
+
+// mpv reinitializes the decoder before it seeks back to the current frame.
+// Hold playback until that seek starts, or VideoToolbox can receive packets
+// without their reference frames and fall back to software (-12909).
+func (p *Player) switchIOSHWDecLocked(mode HWDecMode) (err error) {
+	c := p.client
+	s := p.loadSnap()
+	if s.VideoWidth == 0 || s.EOF {
+		return p.applyHWDecLocked(mode)
+	}
+	if cur, _ := c.GetPropertyString("hwdec"); cur == string(mode) {
+		return nil
+	}
+	// A previous seek needs a valid video timestamp before another decoder
+	// reinit can target it. Otherwise playback jumps to the next keyframe.
+	if err := p.waitIOSDecoderSeekLocked(false); err != nil {
+		return err
+	}
+	// Without a keyframe to rewind to, reinit discards the working decoder
+	// and playback can stall until the next keyframe arrives.
+	seekable, err := c.GetPropertyFlag("seekable")
+	if err != nil {
+		return err
+	}
+	if !seekable {
+		raw, _ := c.GetPropertyNode("demuxer-cache-state")
+		pts, ok := c.TryGetPropertyFloat64("time-pos")
+		pos := durationFromSeconds(pts)
+		if !ok || !slices.ContainsFunc(parseCacheRanges(raw), func(r CacheRange) bool {
+			return r.Start <= pos && pos < r.End
+		}) {
+			return fmt.Errorf("player: cannot switch decoder outside the seekable range: %w", errors.ErrUnsupported)
+		}
+	}
+	paused, err := c.GetPropertyFlag("pause")
+	if err != nil {
+		return err
+	}
+	if !paused {
+		if err := c.SetPropertyFlag("pause", true); err != nil {
+			return err
+		}
+		defer func() {
+			if resumeErr := c.SetPropertyFlag("pause", false); resumeErr != nil {
+				err = errors.Join(err, resumeErr)
+			}
+		}()
+	}
+	if err := p.applyHWDecLocked(mode); err != nil {
+		return err
+	}
+	return p.waitIOSDecoderSeekLocked(true)
+}
+
+// Read mpv directly: SetHWDec may itself be called from the event goroutine.
+func (p *Player) waitIOSDecoderSeekLocked(starting bool) error {
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for !p.closing.Load() {
+		// Sample the queue first. EventSeek may arrive during the property read.
+		queued := p.iosSeekQueued.Load()
+		seeking, err := p.client.GetPropertyFlag("seeking")
+		if err != nil {
+			return err
+		}
+		if starting {
+			if seeking {
+				return nil
+			}
+			// A short seek can finish between reads. hwdec-current becomes
+			// available again once the new decoder has produced a frame.
+			if _, err := p.client.GetPropertyString("hwdec-current"); err == nil {
+				return nil
+			}
+		} else if seeking {
+			p.iosSeekQueued.Store(false)
+		} else if !queued {
+			// Reinitializing while a user seek is still queued would
+			// replace its target with the previous video timestamp.
+			return nil
+		}
+		if time.Now().After(deadline) {
+			p.iosSeekQueued.Store(false)
+			return errors.New("player: timed out waiting for decoder seek")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return ErrClosed
 }
 
 // CurrentHWDec returns the active hardware decoder reported by libmpv
@@ -1315,7 +1418,15 @@ func (p *Player) positionCommand(args ...string) error {
 		p.markVisualDirty()
 		p.ssCache = screenshotCache{}
 		p.posForce.Store(true)
-		return p.client.Command(args...)
+		isSeek := runtime.GOOS == "ios" && args[0] == "seek"
+		if isSeek {
+			p.iosSeekQueued.Store(true)
+		}
+		err := p.client.Command(args...)
+		if isSeek && err != nil {
+			p.iosSeekQueued.Store(false)
+		}
+		return err
 	})
 }
 
@@ -1826,6 +1937,9 @@ func (p *Player) eventLoop() {
 			p.refreshCacheRanges(true)
 			p.notifyUI()
 		case mpv.EventSeek, mpv.EventPlaybackRestart:
+			if runtime.GOOS == "ios" && ev.ID == mpv.EventSeek {
+				p.iosSeekQueued.Store(false)
+			}
 			p.markVisualDirty()
 			// Deliver the post-seek position without throttling.
 			p.posForce.Store(true)
@@ -1958,6 +2072,14 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 	hasFlag := ep.Format == mpv.FormatFlag && ep.Data != nil
 	hasInt := ep.Format == mpv.FormatInt64 && ep.Data != nil
 	hasStr := ep.Format == mpv.FormatString && ep.Data != nil
+
+	// Recheck after SetHWDec releases cmdMu so its temporary pause never
+	// becomes a user-visible paused state.
+	if runtime.GOOS == "ios" && id == propPause && hasFlag && *(*int32)(ep.Data) != 0 {
+		if paused, err := p.GetPropertyString("pause"); err == nil && paused == "no" {
+			return
+		}
+	}
 
 	p.mu.Lock()
 	switch id {

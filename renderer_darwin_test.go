@@ -3,9 +3,108 @@
 package player
 
 import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 )
+
+func TestIOSHWDecSwitchPreservesPlayback(t *testing.T) {
+	// The next keyframe is at 8s. A decoder that starts without its
+	// reference frames would jump there or fall back to software.
+	clip := genClip(t, requireLibMPVAndFFmpeg(t), "long-gop.mkv", clipSpec{dur: 12, fps: 30, gop: 240})
+	p := newTestPlayer(t, Options{HWDec: HWDecVideoToolboxCopy})
+	if err := p.Open(clip); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "first decoded frames", func() bool {
+		s := p.Snapshot()
+		return s.VideoWidth > 0 && s.Position > 300*time.Millisecond && s.CurrentHWDec != ""
+	})
+	// Headless macOS runners may only have software decoding.
+	initial := p.CurrentHWDec()
+	set := func(mode HWDecMode) {
+		t.Helper()
+		if err := p.withCommand(func() error { return p.switchIOSHWDecLocked(mode) }); err != nil {
+			t.Fatalf("switch to %q: %v", mode, err)
+		}
+		if got, err := p.GetPropertyString("hwdec"); err != nil || got != string(mode) {
+			t.Fatalf("hwdec = %q, %v, want %q", got, err, mode)
+		}
+	}
+	before := p.Snapshot().Position
+	set(HWDecNone)
+	set(HWDecVideoToolboxCopy)
+	waitFor(t, 5*time.Second, "playing with original decoder", func() bool {
+		s := p.Snapshot()
+		return s.State == StatePlaying && s.Position > before+200*time.Millisecond && s.CurrentHWDec == initial
+	})
+	if pos := p.Snapshot().Position; pos >= 8*time.Second {
+		t.Fatalf("jumped to next keyframe: %v -> %v", before, pos)
+	}
+
+	if err := p.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Seek(2500 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "paused at target", func() bool {
+		s := p.Snapshot()
+		return s.Paused && s.Position >= 2450*time.Millisecond
+	})
+	set(HWDecNone)
+	waitFor(t, 5*time.Second, "paused software decoder", func() bool {
+		hw, _ := p.GetPropertyString("hwdec-current")
+		return hw == "no" && p.Snapshot().Paused
+	})
+	set(HWDecVideoToolboxCopy)
+	waitFor(t, 5*time.Second, "paused decoder ready", func() bool {
+		seeking, _ := p.GetPropertyString("seeking")
+		hw, _ := p.GetPropertyString("hwdec-current")
+		return seeking == "no" && hw == initial
+	})
+	if s := p.Snapshot(); !s.Paused || s.Position < 2450*time.Millisecond || s.Position > 2550*time.Millisecond {
+		t.Fatalf("paused switch moved playback: pause=%v position=%v", s.Paused, s.Position)
+	}
+}
+
+func TestIOSHWDecSwitchWithoutSeekableFrames(t *testing.T) {
+	clip := genClip(t, requireLibMPVAndFFmpeg(t), "stream.mkv", clipSpec{dur: 6})
+	data, err := os.ReadFile(clip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/x-matroska")
+		w.(http.Flusher).Flush() // stream without Content-Length or Range support
+		_, _ = w.Write(data)
+	}))
+	defer srv.Close()
+	p := newTestPlayer(t, Options{ExtraOptions: map[string]string{
+		"cache": "no", "demuxer-seekable-cache": "no",
+	}})
+	if err := p.Open(srv.URL + "/stream.mkv"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "non-seekable playback", func() bool {
+		s := p.Snapshot()
+		return s.VideoWidth > 0 && !s.Seekable && s.Position > 200*time.Millisecond
+	})
+	before := p.Snapshot().Position
+	err = p.withCommand(func() error { return p.switchIOSHWDecLocked(HWDecVideoToolboxCopy) })
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("switch on unseekable input: %v", err)
+	}
+	if mode, _ := p.GetPropertyString("hwdec"); mode != "no" {
+		t.Fatalf("changed decoder to %q", mode)
+	}
+	waitFor(t, 3*time.Second, "uninterrupted playback", func() bool {
+		return p.Snapshot().Position > before+250*time.Millisecond
+	})
+}
 
 func TestIOSVideoFormatFilter(t *testing.T) {
 	clip := genClip(t, requireLibMPVAndFFmpeg(t), "red.mp4", clipSpec{dur: 1})
