@@ -4,7 +4,7 @@ English | [中文文档](README_ZH.md)
 
 [![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/plugins)
 
-A native video player plugin for [MyGo](https://github.com/egoist/mygo), powered by libmpv (zero cgo on desktops; zero-copy hardware rendering on macOS, iOS, and Android). Use it for MKV and other media formats, multiple audio and subtitle tracks, or streams that need authentication. MyGo's built-in `ui/video` is suitable for simple clips and web playback.
+A native video player plugin for [MyGo](https://github.com/egoist/mygo), powered by libmpv (zero cgo on desktops, GPU rendering on macOS, iOS, and Android). Use it for MKV and other media formats, multiple audio and subtitle tracks, or streams that need authentication. MyGo's built-in `ui/video` is suitable for simple clips and web playback.
 
 ![Example player with subtitles and an audio track menu over a 4K video](docs/screenshot.webp)
 
@@ -12,7 +12,7 @@ Sample footage: *Big Buck Bunny* (© 2008 Blender Foundation, CC-BY 3.0).
 
 ## Install and run
 
-Use the Go and MyGo versions in [go.mod](go.mod). Prebuilt LGPL-2.1+ libmpv is supported for macOS, Windows, Linux (amd64/arm64), iOS (arm64 / simulator), and Android (arm64-v8a / x86_64). `mygo dev` and `mygo build` discover desktop libraries through [internal/desktopmpv/mygo-plugin.json](internal/desktopmpv/mygo-plugin.json) and bundle mobile libraries via the `internal/mobilempv` native module (`VideoToolbox` + zero-copy `IOSurface` Metal texture on iOS; `MediaCodec` + zero-copy OpenGL ES `SurfaceView` on Android). Packages that import this plugin can also build for `js/wasm`, where `player.New` returns `errors.ErrUnsupported`.
+Use the Go and MyGo versions in [go.mod](go.mod). Prebuilt LGPL-2.1+ libmpv is supported for macOS, Windows, Linux (amd64/arm64), iOS (arm64 / simulator), and Android (arm64-v8a / x86_64). `mygo dev` and `mygo build` discover desktop libraries through [internal/desktopmpv/mygo-plugin.json](internal/desktopmpv/mygo-plugin.json) and bundle mobile libraries via the `internal/mobilempv` native module. On iOS, the default is `VideoToolbox` copy-back decoding. OpenGL ES and Metal share the rendered frame through `IOSurface` without another copy. Android uses `MediaCodec` with a zero-copy OpenGL ES `SurfaceView`. Packages that import this plugin can also build for `js/wasm`, where `player.New` returns `errors.ErrUnsupported`.
 
 ```bash
 go get github.com/arixbit/mygo-player

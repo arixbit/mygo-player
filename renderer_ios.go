@@ -180,6 +180,7 @@ func defaultVOOptions() [][2]string {
 		// 64-bit float FBO bandwidth and dithering passes by rendering in 8-bit RGBA.
 		{"fbo-format", "rgba8"},
 		{"dither", "no"},
+		{"vf", iosVideoFormatFilter},
 	}
 	if dir, family := prepareIOSFontsDir(); dir != "" {
 		opts = append(opts,
@@ -191,7 +192,9 @@ func defaultVOOptions() [][2]string {
 	return opts
 }
 
-func defaultHWDec() HWDecMode { return HWDecAutoSafe }
+// Direct VideoToolbox textures can distort NV12 chroma or fail to import
+// P010 on iOS GLES. Keep hardware decoding and let mpv upload the planes.
+func defaultHWDec() HWDecMode { return HWDecVideoToolboxCopy }
 
 func defaultAudioOutput() string { return "" }
 

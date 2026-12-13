@@ -17,6 +17,7 @@ const (
 	// HWDecVideoToolbox explicitly requests Apple VideoToolbox zero-copy decoding.
 	HWDecVideoToolbox HWDecMode = "videotoolbox"
 	// HWDecVideoToolboxCopy requests VideoToolbox decoding with copy-back.
+	// This is the default on iOS.
 	HWDecVideoToolboxCopy HWDecMode = "videotoolbox-copy"
 	// HWDecD3D11VACopy explicitly requests Windows D3D11VA hardware decoding with copy-back.
 	HWDecD3D11VACopy HWDecMode = "d3d11va-copy"
@@ -29,6 +30,11 @@ const (
 	// HWDecNone disables hardware decoding (software decoding only).
 	HWDecNone HWDecMode = "no"
 )
+
+// Keep NV12 as-is. P010 copy-back frames have a color cast on iOS GLES.
+// Excluding the big-endian alternative lets FFmpeg negotiate native planar
+// 10-bit YUV without forcing all inputs through a fixed pixel format.
+const iosVideoFormatFilter = "noformat=pix_fmts=p010le|yuv420p10be"
 
 // QualityProfile selects a built-in video scaling and HDR tone-mapping preset.
 // GPU-only options (such as libplacebo scalers and debanding) are applied on a
@@ -183,8 +189,8 @@ func (s State) String() string {
 
 // Options configures a new Player created by New.
 type Options struct {
-	// HWDec configures hardware decoding. Defaults to HWDecAutoSafe on macOS
-	// and HWDecAutoCopy on Windows and Linux.
+	// HWDec configures hardware decoding. Defaults to HWDecVideoToolboxCopy
+	// on iOS, HWDecAutoSafe on macOS, and HWDecAutoCopy on Windows and Linux.
 	HWDec HWDecMode
 	// Quality selects a built-in scaling and HDR tone-mapping preset
 	// (QualityDefault, QualityFast, QualityBalanced, QualityHigh).
@@ -239,6 +245,7 @@ type Options struct {
 	// Empty disables log message delivery.
 	LogLevel string
 	// ExtraOptions sets arbitrary libmpv options before mpv_initialize.
+	// On iOS, setting "vf" replaces the default P010 color correction.
 	ExtraOptions map[string]string
 	// OnLog receives libmpv log lines and iOS subtitle font diagnostics when LogLevel is set.
 	// Runs on the player's background event goroutine.

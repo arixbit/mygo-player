@@ -7,6 +7,40 @@ import (
 	"time"
 )
 
+func TestIOSVideoFormatFilter(t *testing.T) {
+	clip := genClip(t, requireLibMPVAndFFmpeg(t), "red.mp4", clipSpec{dur: 1})
+	for _, tc := range []struct{ input, want string }{
+		{"nv12", "nv12"},
+		{"p010", "yuv420p10"},
+		{"yuv420p", "yuv420p"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			// Simulate VideoToolbox copy-back or software output before the iOS filter.
+			p := newTestPlayer(t, Options{ExtraOptions: map[string]string{
+				"vf": "format=fmt=" + tc.input + "," + iosVideoFormatFilter,
+			}})
+			if err := p.Open(clip, OpenOptions{Paused: true}); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, 5*time.Second, "paused video frame", func() bool {
+				s := p.Snapshot()
+				return s.State == StatePaused && s.VideoWidth > 0 && p.FramesRendered() > 0
+			})
+			if got, err := p.GetPropertyString("video-out-params/pixelformat"); err != nil || got != tc.want {
+				t.Fatalf("output format = %q, %v, want %q", got, err, tc.want)
+			}
+			im, err := p.Screenshot(ScreenshotWindow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := im.RGBAAt(im.Bounds().Dx()/2, im.Bounds().Dy()/2)
+			if c.R < 240 || c.G > 15 || c.B > 15 {
+				t.Fatalf("expected red, got %v", c)
+			}
+		})
+	}
+}
+
 func TestSurfacePoolRequiresFreeSlot(t *testing.T) {
 	busy := map[*surfaceSlot]bool{}
 	pool := newSurfacePool(

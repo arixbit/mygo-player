@@ -4,7 +4,7 @@
 
 [![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/plugins)
 
-面向 [MyGo](https://github.com/egoist/mygo) 的跨端原生视频播放器插件，使用 libmpv（桌面端零 cgo；macOS / iOS / Android 均采用零拷贝硬件渲染）。适合播放 MKV 等媒体、切换多音轨与 ASS/SRT 字幕、访问需要鉴权的流媒体。简单短片和网页播放可使用 MyGo 内置的 `ui/video`。
+面向 [MyGo](https://github.com/egoist/mygo) 的跨端原生视频播放器插件，使用 libmpv（桌面端零 cgo，macOS / iOS / Android 支持 GPU 渲染）。适合播放 MKV 等媒体、切换多音轨与 ASS/SRT 字幕、访问需要鉴权的流媒体。简单短片和网页播放可使用 MyGo 内置的 `ui/video`。
 
 ![示例播放器在 4K 视频上叠加字幕和音轨菜单](docs/screenshot.webp)
 
@@ -12,7 +12,7 @@
 
 ## 安装和运行
 
-Go 和 MyGo 版本见 [go.mod](go.mod)。LGPL 2.1+ 预构建 libmpv 支持 macOS、Windows、Linux（amd64/arm64）、iOS（arm64 / 模拟器，VideoToolbox + IOSurface Metal 零拷贝）以及 Android（arm64-v8a / x86_64，MediaCodec + OpenGL ES SurfaceView 零拷贝）。`mygo dev` 和 `mygo build` 在桌面端通过 [internal/desktopmpv/mygo-plugin.json](internal/desktopmpv/mygo-plugin.json) 发现动态库，在移动端通过 `internal/mobilempv` 原生模块自动打包。导入插件的应用也可构建为 `js/wasm`，该平台的 `player.New` 返回 `errors.ErrUnsupported`。
+Go 和 MyGo 版本见 [go.mod](go.mod)。LGPL 2.1+ 预构建 libmpv 支持 macOS、Windows、Linux（amd64/arm64）、iOS（arm64 / 模拟器，默认使用 VideoToolbox 硬解回拷，OpenGL ES 和 Metal 通过 IOSurface 零拷贝共享画面）以及 Android（arm64-v8a / x86_64，MediaCodec + OpenGL ES SurfaceView 零拷贝）。`mygo dev` 和 `mygo build` 在桌面端通过 [internal/desktopmpv/mygo-plugin.json](internal/desktopmpv/mygo-plugin.json) 发现动态库，在移动端通过 `internal/mobilempv` 原生模块自动打包。导入插件的应用也可构建为 `js/wasm`，该平台的 `player.New` 返回 `errors.ErrUnsupported`。
 
 ```bash
 go get github.com/arixbit/mygo-player
