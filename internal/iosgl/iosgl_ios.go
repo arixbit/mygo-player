@@ -14,6 +14,7 @@ package iosgl
 #include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <OpenGLES/EAGL.h>
+#include <OpenGLES/EAGLIOSurface.h>
 #include <OpenGLES/ES3/gl.h>
 #include <OpenGLES/ES3/glext.h>
 
@@ -88,9 +89,55 @@ static CFDictionaryRef mygo_ios_pixel_buffer_attributes(void) {
 	return attrs;
 }
 
+static GLuint mygo_ios_framebuffer(GLenum target, GLuint tex) {
+	glBindTexture(target, tex);
+	glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+	GLuint fbo = 0;
+	glGenFramebuffers(1, &fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, tex, 0);
+	GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glBindTexture(target, 0);
+	if (status != GL_FRAMEBUFFER_COMPLETE) {
+		glDeleteFramebuffers(1, &fbo);
+		return 0;
+	}
+	return fbo;
+}
+
+// A direct GLES texture can outlive a single render without keeping a
+// CVPixelBuffer (and its IOSurface use count) alive. Fall back to transient
+// Core Video bindings if the driver cannot leave the surface recyclable.
+static GLuint mygo_ios_surface_texture(IOSurfaceRef surface, int32_t width, int32_t height, GLuint *texOut) {
+	GLuint tex = 0;
+	glGenTextures(1, &tex);
+	if (!tex) {
+		return 0;
+	}
+	glBindTexture(GL_TEXTURE_2D, tex);
+	BOOL ok = [[EAGLContext currentContext] texImageIOSurface:surface
+		target:GL_TEXTURE_2D internalFormat:GL_RGBA width:width height:height
+		format:GL_BGRA_EXT type:GL_UNSIGNED_BYTE plane:0];
+	GLuint fbo = ok ? mygo_ios_framebuffer(GL_TEXTURE_2D, tex) : 0;
+	if (!fbo || IOSurfaceIsInUse(surface)) {
+		glBindTexture(GL_TEXTURE_2D, 0);
+		glDeleteFramebuffers(1, &fbo);
+		glDeleteTextures(1, &tex);
+		return 0;
+	}
+	*texOut = tex;
+	return fbo;
+}
+
 // The pool owns the storage, not a persistent pixel buffer. Core Video marks
 // an IOSurface in use for as long as a pixel buffer wraps it.
-static int32_t mygo_ios_new_surface(int32_t width, int32_t height, uintptr_t *surfaceOut) {
+static int32_t mygo_ios_new_surface(int32_t width, int32_t height, uintptr_t *surfaceOut,
+	GLuint *texOut, GLuint *fboOut) {
 	CFDictionaryRef attrs = mygo_ios_pixel_buffer_attributes();
 	if (attrs == NULL) {
 		return -2;
@@ -118,10 +165,13 @@ static int32_t mygo_ios_new_surface(int32_t width, int32_t height, uintptr_t *su
 	CFRetain(surf);
 	CVPixelBufferRelease(pb);
 	*surfaceOut = (uintptr_t)surf;
+	*fboOut = mygo_ios_surface_texture(surf, width, height, texOut);
 	return 0;
 }
 
-static void mygo_ios_release_surface(uintptr_t surfaceRef) {
+static void mygo_ios_release_surface(uintptr_t surfaceRef, GLuint tex, GLuint fbo) {
+	glDeleteFramebuffers(1, &fbo);
+	glDeleteTextures(1, &tex);
 	if (surfaceRef != 0) {
 		CFRelease((IOSurfaceRef)(void *)surfaceRef);
 	}
@@ -163,21 +213,8 @@ static int32_t mygo_ios_bind_surface(uintptr_t cacheRef, uintptr_t surfaceRef, i
 
 	GLenum target = CVOpenGLESTextureGetTarget(cvTex);
 	GLuint tex = CVOpenGLESTextureGetName(cvTex);
-	glBindTexture(target, tex);
-	glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-	glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-	glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-	GLuint fbo = 0;
-	glGenFramebuffers(1, &fbo);
-	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, tex, 0);
-	GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-	glBindFramebuffer(GL_FRAMEBUFFER, 0);
-	glBindTexture(target, 0);
-	if (status != GL_FRAMEBUFFER_COMPLETE) {
-		glDeleteFramebuffers(1, &fbo);
+	GLuint fbo = mygo_ios_framebuffer(target, tex);
+	if (fbo == 0) {
 		CFRelease(cvTex);
 		CVPixelBufferRelease(pb);
 		return -6;
@@ -285,15 +322,17 @@ func (c TextureCache) Release() {
 	C.mygo_ios_cv_tex_cache_release(C.uintptr_t(c))
 }
 
-// NewSurface returns an IOSurface owned by the pool. ReleaseSurface drops that reference.
-func NewSurface(w, h int) (uintptr, int32) {
-	var surface C.uintptr_t
-	rc := C.mygo_ios_new_surface(C.int32_t(w), C.int32_t(h), &surface)
-	return uintptr(surface), int32(rc)
+// NewSurface returns pool storage and, when supported, a reusable texture and FBO.
+// Both creation and release must run on the render thread with its context current.
+func NewSurface(w, h int) (surface uintptr, tex, fbo uint32, rc int32) {
+	var ref C.uintptr_t
+	var texture, framebuffer C.GLuint
+	status := C.mygo_ios_new_surface(C.int32_t(w), C.int32_t(h), &ref, &texture, &framebuffer)
+	return uintptr(ref), uint32(texture), uint32(framebuffer), int32(status)
 }
 
-func ReleaseSurface(surface uintptr) {
-	C.mygo_ios_release_surface(C.uintptr_t(surface))
+func ReleaseSurface(surface uintptr, tex, fbo uint32) {
+	C.mygo_ios_release_surface(C.uintptr_t(surface), C.GLuint(tex), C.GLuint(fbo))
 }
 
 // Binding holds the GLES and Core Video views of a pool surface for one render.
