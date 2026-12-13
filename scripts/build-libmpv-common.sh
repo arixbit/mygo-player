@@ -1,6 +1,10 @@
 # Shared LGPL libmpv dependency recipes. The platform entry points set their
 # compiler environment and own the platform-specific mpv build and checks.
 
+# Default empty arrays so scripts using `set -u` never fail on desktop hosts.
+declare -p AUTOTOOLS_HOST_ARGS >/dev/null 2>&1 || AUTOTOOLS_HOST_ARGS=()
+declare -p FFMPEG_CROSS_ARGS >/dev/null 2>&1 || FFMPEG_CROSS_ARGS=()
+
 # Pinned upstream release versions (strictly LGPL-2.1+ / permissive).
 ZLIB_VER="1.3.1"
 FRIBIDI_VER="1.0.16"
@@ -23,7 +27,7 @@ fetch_tar() {
   fi
   mkdir -p "$dest"
   echo "==> Downloading $url"
-  if [[ "$LIBMPV_PLATFORM" == macos ]]; then
+  if [[ "$LIBMPV_PLATFORM" == macos || "$LIBMPV_PLATFORM" == ios ]]; then
     curl -fL --retry 3 --retry-delay 2 "$url" | tar -x --strip-components=1 -C "$dest"
   else
     local archive="$LIBMPV_ARCHIVE_DIR/$(basename "$url")"
@@ -40,6 +44,9 @@ install_static_meson() {
   if [[ "$LIBMPV_PLATFORM" == windows ]]; then
     src="$(cygpath -m "$src")"
   fi
+  if [[ -n "${MESON_CROSS_FILE:-}" ]]; then
+    set -- --cross-file "$MESON_CROSS_FILE" "$@"
+  fi
   meson setup "$build" "$src" \
     --prefix="$MESON_PREFIX" --libdir=lib --buildtype=release --default-library=static "$@"
   ninja -C "$build" -j"$JOBS" install
@@ -51,7 +58,7 @@ install_static_autotools() {
   (
     cd "$SRC_DIR/$name"
     set -- --prefix="$PREFIX" --enable-static --disable-shared "$@"
-    if [[ "$LIBMPV_PLATFORM" == windows ]]; then
+    if [[ "${#AUTOTOOLS_HOST_ARGS[@]}" -gt 0 ]]; then
       set -- "${AUTOTOOLS_HOST_ARGS[@]}" "$@"
     fi
     ./configure "$@"
@@ -65,11 +72,13 @@ install_static_autotools() {
 build_common_libraries() {
   local freetype_zlib=external placebo_opengl=enabled
   case "$LIBMPV_PLATFORM" in
-    macos) freetype_zlib=system ;;
+    macos|ios|android) freetype_zlib=system ;;
     linux) placebo_opengl=disabled ;;
   esac
 
-  fetch_tar "https://github.com/fribidi/fribidi/releases/download/v${FRIBIDI_VER}/fribidi-${FRIBIDI_VER}.tar.xz" "$SRC_DIR/fribidi"
+  # Debian mirrors the byte-identical upstream tarball. GitHub release downloads
+  # can return HTTP 403 on hosted runners.
+  fetch_tar "https://deb.debian.org/debian/pool/main/f/fribidi/fribidi_${FRIBIDI_VER}.orig.tar.xz" "$SRC_DIR/fribidi"
   install_static_meson fribidi -Ddocs=false -Dtests=false -Dbin=false
 
   fetch_tar "https://download.savannah.gnu.org/releases/freetype/freetype-${FREETYPE_VER}.tar.xz" "$SRC_DIR/freetype"
@@ -83,8 +92,8 @@ build_common_libraries() {
     -Dharfbuzz=disabled -Dpng=disabled -Dbrotli=disabled -Dbzip2=disabled -Dzlib="$freetype_zlib" -Dtests=disabled
 
   case "$LIBMPV_PLATFORM" in
-    macos) set -- -Dcoretext=enabled ;;
-    linux) set -- ;;
+    macos|ios) set -- -Dcoretext=enabled ;;
+    linux|android) set -- ;;
     windows) set -- -Dgdi=enabled -Ddirectwrite=enabled ;;
   esac
   fetch_tar "https://github.com/harfbuzz/harfbuzz/releases/download/${HARFBUZZ_VER}/harfbuzz-${HARFBUZZ_VER}.tar.xz" "$SRC_DIR/harfbuzz"
@@ -97,8 +106,9 @@ build_common_libraries() {
 
   # Use each platform's system font discovery backend.
   case "$LIBMPV_PLATFORM" in
-    macos) set -- --enable-coretext --disable-fontconfig ;;
+    macos|ios) set -- --enable-coretext --disable-fontconfig ;;
     linux) set -- --enable-fontconfig ;;
+    android) set -- --disable-fontconfig --disable-coretext --disable-directwrite --disable-require-system-font-provider ;;
     windows) set -- --enable-directwrite --disable-fontconfig ;;
   esac
   fetch_tar "https://github.com/libass/libass/releases/download/${LIBASS_VER}/libass-${LIBASS_VER}.tar.xz" "$SRC_DIR/libass"
@@ -135,13 +145,26 @@ build_common_libraries() {
       -DCMAKE_OSX_ARCHITECTURES="$ARCH"
       -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_MIN"
     )
+  elif [[ "$LIBMPV_PLATFORM" == ios ]]; then
+    cmake_args+=(
+      -DCMAKE_SYSTEM_NAME=iOS
+      -DCMAKE_OSX_SYSROOT="$SDK_PATH"
+      -DCMAKE_OSX_ARCHITECTURES="$ARCH"
+      -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN"
+    )
+  elif [[ "$LIBMPV_PLATFORM" == android ]]; then
+    cmake_args+=(
+      -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+      -DANDROID_ABI="$ANDROID_ABI"
+      -DANDROID_PLATFORM="android-$ANDROID_API"
+    )
   elif [[ "$LIBMPV_PLATFORM" == windows ]]; then
     uchardet_src="$(cygpath -m "$uchardet_src")"
   fi
   cmake -S "$uchardet_src" -B "$uchardet_build" "${cmake_args[@]}"
   cmake --build "$uchardet_build" -j"$JOBS"
   cmake --install "$uchardet_build"
-  if [[ "$LIBMPV_PLATFORM" == macos && -f "$PREFIX/lib/pkgconfig/uchardet.pc" ]]; then
+  if [[ ("$LIBMPV_PLATFORM" == macos || "$LIBMPV_PLATFORM" == ios || "$LIBMPV_PLATFORM" == android) && -f "$PREFIX/lib/pkgconfig/uchardet.pc" ]]; then
     awk '{gsub(/-lstdc\+\+/, "-lc++"); print}' "$PREFIX/lib/pkgconfig/uchardet.pc" > "$PREFIX/lib/pkgconfig/uchardet.pc.tmp"
     mv "$PREFIX/lib/pkgconfig/uchardet.pc.tmp" "$PREFIX/lib/pkgconfig/uchardet.pc"
   elif [[ "$LIBMPV_PLATFORM" == windows ]]; then
@@ -164,14 +187,16 @@ build_common_libraries() {
     ./autogen.sh
   )
   local zimg_stl="-lstdc++"
-  local zimg_extra=()
+  set --
   if [[ "$LIBMPV_PLATFORM" == macos ]]; then
     zimg_stl="-lc++"
-    zimg_extra+=(--host="${FFMPEG_ARCH/arm64/aarch64}-apple-darwin")
+    set -- --host="${FFMPEG_ARCH/arm64/aarch64}-apple-darwin"
+  elif [[ "$LIBMPV_PLATFORM" == ios || "$LIBMPV_PLATFORM" == android ]]; then
+    zimg_stl="-lc++"
   elif [[ "$LIBMPV_PLATFORM" == windows && "$ARCH" == "aarch64" ]]; then
     zimg_stl="-lc++"
   fi
-  install_static_autotools zimg "${zimg_extra[@]}" \
+  install_static_autotools zimg "$@" \
     --disable-testapp --disable-example --disable-unit-test STL_LIBS="$zimg_stl"
   pkg-config --static --cflags --libs zimg
 
@@ -196,6 +221,9 @@ build_ffmpeg() (
   if [[ "$LIBMPV_PLATFORM" == windows ]]; then
     compiler+=(--as="$CC" --ar="$AR" --ranlib="$RANLIB" --nm="$NM" --strip="$STRIP")
     threads=(--enable-w32threads --disable-pthreads)
+  fi
+  if [[ "${#FFMPEG_CROSS_ARGS[@]}" -gt 0 ]]; then
+    compiler+=("${FFMPEG_CROSS_ARGS[@]}")
   fi
   fetch_tar "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VER}.tar.xz" "$SRC_DIR/ffmpeg"
   mkdir -p "$BUILD_DIR/ffmpeg"

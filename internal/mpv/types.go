@@ -109,6 +109,13 @@ const (
 // RenderUpdateFrame indicates a new frame should be rendered.
 const RenderUpdateFrame uint64 = 1 << 0
 
+// mpv_render_frame_info_flag describes the next pending render.
+const (
+	RenderFramePresent uint64 = 1 << iota
+	RenderFrameRedraw
+	RenderFrameRepeat
+)
+
 // Node matches libmpv's mpv_node (16 bytes on 64-bit platforms).
 type Node struct {
 	U      uint64

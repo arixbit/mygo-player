@@ -11,30 +11,36 @@ import (
 )
 
 type libSyms struct {
-	free                  uintptr
-	freeNodeContents      uintptr
-	getProperty           uintptr
-	getPropertyStr        uintptr
-	setProperty           uintptr
-	setPropertyStr        uintptr
-	command               uintptr
-	commandNode           uintptr
-	wakeup                uintptr
-	renderContextUpdate   uintptr
-	renderContextRender   uintptr
-	renderContextSwap     uintptr
+	free                uintptr
+	freeNodeContents    uintptr
+	getProperty         uintptr
+	getPropertyStr      uintptr
+	setProperty         uintptr
+	setPropertyStr      uintptr
+	command             uintptr
+	commandNode         uintptr
+	wakeup              uintptr
+	renderContextUpdate uintptr
+	renderContextRender uintptr
+	renderContextSwap   uintptr
 }
 
 func bindFastSyms(lib *ffi.Library, out *libSyms) {
 	if lib == nil {
 		return
 	}
-	resolve := func(name string) uintptr {
+	bindFastSymsFromResolver(func(name string) uintptr {
 		addr, err := lib.Symbol(name)
 		if err != nil {
 			return 0
 		}
 		return addr
+	}, out)
+}
+
+func bindFastSymsFromResolver(resolve func(string) uintptr, out *libSyms) {
+	if resolve == nil || out == nil {
+		return
 	}
 	*out = libSyms{
 		free:                resolve("mpv_free"),

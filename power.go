@@ -17,19 +17,25 @@ const (
 // powerHooks abstracts mygo.Power so unit tests can verify wake-assertion and
 // lock-screen/suspend lifecycles without starting a native OS run loop.
 type powerHooks struct {
-	ready        func() bool
-	dispatch     func(fn func())
-	keepAwake    func(reason string, display bool) func()
-	onLockScreen func(fn func()) func()
-	onSuspend    func(fn func()) func()
+	ready          func() bool
+	dispatch       func(fn func())
+	keepAwake      func(reason string, display bool) func()
+	onLockScreen   func(fn func()) func()
+	onSuspend      func(fn func()) func()
+	onResume       func(fn func()) func()
+	onResignActive func(fn func()) func()
+	onBecomeActive func(fn func()) func()
 }
 
 var defaultPowerHooks = powerHooks{
-	ready:        mygo.App.IsReady,
-	dispatch:     mygo.App.WhenReady,
-	keepAwake:    mygo.Power.KeepAwake,
-	onLockScreen: mygo.Power.OnLockScreen,
-	onSuspend:    mygo.Power.OnSuspend,
+	ready:          mygo.App.IsReady,
+	dispatch:       mygo.App.WhenReady,
+	keepAwake:      mygo.Power.KeepAwake,
+	onLockScreen:   mygo.Power.OnLockScreen,
+	onSuspend:      mygo.Power.OnSuspend,
+	onResume:       mygo.Power.OnResume,
+	onResignActive: mygo.App.OnDidResignActive,
+	onBecomeActive: mygo.App.OnDidBecomeActive,
 }
 
 // powerGuard manages display/system wake assertions and lock/suspend pause
@@ -40,14 +46,17 @@ type powerGuard struct {
 	pauseOnLockScreen bool
 	onPause           func()
 
-	mu         sync.Mutex
-	desired    wakeMode
-	active     wakeMode
-	release    func()
-	scheduled  bool
-	closed     bool
-	offLock    func()
-	offSuspend func()
+	mu           sync.Mutex
+	desired      wakeMode
+	active       wakeMode
+	release      func()
+	scheduled    bool
+	closed       bool
+	offLock      func()
+	offSuspend   func()
+	offBgResign  func()
+	offBgSuspend func()
+	offBgActive  func()
 }
 
 func newPowerGuard(hooks powerHooks, preventSleep, pauseOnLockScreen bool, onPause func()) *powerGuard {
@@ -76,6 +85,80 @@ func newPowerGuard(hooks powerHooks, preventSleep, pauseOnLockScreen bool, onPau
 		}
 	}
 	return g
+}
+
+// watchBackground subscribes app activation and suspend callbacks for platforms
+// (such as iOS) where hardware video sessions (VideoToolbox) begin revoking on
+// willResignActive, GPU submissions must stop synchronously on didEnterBackground,
+// and hardware decoders only become reliably available again on didBecomeActive
+// (not earlier during willEnterForeground).
+func (g *powerGuard) watchBackground(onResignActive, onSuspend, onBecomeActive func()) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return
+	}
+	oldResign, oldSuspend, oldActive := g.offBgResign, g.offBgSuspend, g.offBgActive
+	g.offBgResign, g.offBgSuspend, g.offBgActive = nil, nil, nil
+	g.mu.Unlock()
+
+	if oldResign != nil {
+		oldResign()
+	}
+	if oldSuspend != nil {
+		oldSuspend()
+	}
+	if oldActive != nil {
+		oldActive()
+	}
+
+	wrap := func(fn func()) func() {
+		return func() {
+			g.mu.Lock()
+			closed := g.closed
+			g.mu.Unlock()
+			if !closed {
+				fn()
+			}
+		}
+	}
+
+	var offResign, offSuspend, offActive func()
+	if onResignActive != nil && g.hooks.onResignActive != nil {
+		offResign = g.hooks.onResignActive(wrap(onResignActive))
+	}
+	if onSuspend != nil && g.hooks.onSuspend != nil {
+		offSuspend = g.hooks.onSuspend(wrap(onSuspend))
+	}
+	if onBecomeActive != nil {
+		if g.hooks.onBecomeActive != nil {
+			offActive = g.hooks.onBecomeActive(wrap(onBecomeActive))
+		} else if g.hooks.onResume != nil {
+			offActive = g.hooks.onResume(wrap(onBecomeActive))
+		}
+	}
+
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		if offResign != nil {
+			offResign()
+		}
+		if offSuspend != nil {
+			offSuspend()
+		}
+		if offActive != nil {
+			offActive()
+		}
+		return
+	}
+	g.offBgResign = offResign
+	g.offBgSuspend = offSuspend
+	g.offBgActive = offActive
+	g.mu.Unlock()
 }
 
 func (g *powerGuard) setWake(mode wakeMode) {
@@ -168,7 +251,9 @@ func (g *powerGuard) close() {
 	g.closed = true
 	g.desired = wakeNone
 	offLock, offSuspend := g.offLock, g.offSuspend
+	offBgResign, offBgSuspend, offBgActive := g.offBgResign, g.offBgSuspend, g.offBgActive
 	g.offLock, g.offSuspend = nil, nil
+	g.offBgResign, g.offBgSuspend, g.offBgActive = nil, nil, nil
 	needRelease := g.active != wakeNone && !g.scheduled && g.hooks.ready != nil && g.hooks.ready()
 	if needRelease {
 		g.scheduled = true
@@ -180,6 +265,15 @@ func (g *powerGuard) close() {
 	}
 	if offSuspend != nil {
 		offSuspend()
+	}
+	if offBgResign != nil {
+		offBgResign()
+	}
+	if offBgSuspend != nil {
+		offBgSuspend()
+	}
+	if offBgActive != nil {
+		offBgActive()
 	}
 	if needRelease {
 		g.hooks.dispatch(g.apply)

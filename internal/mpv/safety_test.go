@@ -23,8 +23,9 @@ func requireLibmpv(t *testing.T) {
 		if err != nil {
 			return
 		}
-		if m, err := os.ReadFile(filepath.Join(root, "mygo-plugin.json")); err == nil {
-			Configure(m, root)
+		manifestDir := filepath.Join(root, "internal", "desktopmpv")
+		if m, err := os.ReadFile(filepath.Join(manifestDir, "mygo-plugin.json")); err == nil {
+			Configure(m, manifestDir)
 		}
 	})
 	if err := Load(); err != nil {

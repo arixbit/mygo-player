@@ -46,6 +46,18 @@ type surfaceInvalidator interface {
 	MarkSurfaceDirty()
 }
 
+type platformViewProvider interface {
+	PlatformView() ui.PlatformView
+}
+
+// backgroundController is implemented by GPU renderers whose platform (iOS)
+// forbids GPU submissions in the background and invalidates active hardware
+// decoder sessions (e.g. VideoToolbox kVTInvalidSessionErr -12903) across
+// background transitions.
+type backgroundController interface {
+	SetBackground(bg bool)
+}
+
 func (p *Player) markVisualDirty() {
 	p.visualGen.Add(1)
 	if inv, ok := p.renderer.(surfaceInvalidator); ok {
@@ -151,18 +163,29 @@ type Player struct {
 	defaultHeaders  map[string]string
 	defaultUA       string
 	defaultReferrer string
+	activeHeaders   map[string]string // guarded by cmdMu
+	activeUA        string            // guarded by cmdMu
+	activeReferrer  string            // guarded by cmdMu
+	httpsBridge     *httpsBridge      // guarded by cmdMu
+
+	subtitleFonts *subtitleFontSupport
 
 	keepOpen         bool
 	networkReconnect bool
 	customLavfOpts   bool
 	power            *powerGuard
 
-	cmdMu      sync.Mutex // serializes open/close/option mutation with mpv
-	closing    atomic.Bool
-	closed     atomic.Bool
-	lastTarget string          // guarded by cmdMu; reloaded by Play after keep-open=no EOF
-	ssCache    screenshotCache // guarded by cmdMu; cleared on visual mutation/play/close
-	statsMeta  statsMetaCache  // guarded by cmdMu; invalidated by statsMetaGen
+	cmdMu           sync.Mutex // serializes open/close/option mutation with mpv
+	closing         atomic.Bool
+	closed          atomic.Bool
+	configuredHWDec HWDecMode       // guarded by cmdMu; initial or SetHWDec mode
+	bgDesired       atomic.Bool     // true while app is suspended in background
+	needsHWDecReset atomic.Bool     // forces hardware decoder reinit on foreground resume
+	hwdecSuspended  bool            // guarded by cmdMu; true when hwdec was temporarily set to "no"
+	savedHWDec      string          // guarded by cmdMu; hwdec mode to restore on foreground resume
+	lastTarget      string          // guarded by cmdMu; reloaded by Play after keep-open=no EOF
+	ssCache         screenshotCache // guarded by cmdMu; cleared on visual mutation/play/close
+	statsMeta       statsMetaCache  // guarded by cmdMu; invalidated by statsMetaGen
 
 	visualGen    atomic.Uint64 // bumped on any visual/playback/property mutation
 	statsMetaGen atomic.Uint64 // bumped on any file/track/hwdec/reconfig mutation
@@ -181,6 +204,7 @@ type Player struct {
 	posPending       atomic.Bool  // a throttled time-pos update awaits flushing
 
 	mu             sync.RWMutex
+	bridgeToken    string // guarded by mu; excluded from user-facing titles and track names
 	snap           Snapshot
 	snapPtr        atomic.Pointer[Snapshot] // lock-free RCU copy of snap
 	posNano        atomic.Int64             // atomic mirror of snap.Position (0-alloc time-pos updates)
@@ -190,6 +214,8 @@ type Player struct {
 	colorLevelsStr string
 	invalidate     func()
 }
+
+var platformInitLog func() (prefix, message string)
 
 // New creates and initializes a libmpv Player integrated with MyGo's UI.
 func New(opts ...Options) (*Player, error) {
@@ -242,20 +268,20 @@ func New(opts ...Options) (*Player, error) {
 		subCodepage = "auto"
 	}
 
-	baseOpts := [][2]string{
-		{"vo", "libmpv"},
-		{"vid", "auto"},
-		{"idle", "yes"},
-		{"config", "no"},
-		{"osd-level", "0"},
-		{"input-default-bindings", "no"},
-		{"input-vo-keyboard", "no"},
-		{"sub-auto", "fuzzy"},
-		{"sub-codepage", subCodepage},
-		{"audio-pitch-correction", "yes"},
-		{"hwdec", string(hwdec)},
-		{"volume", strconv.FormatFloat(vol, 'f', 2, 64)},
-	}
+	baseOpts := append([][2]string{}, defaultVOOptions()...)
+	baseOpts = append(baseOpts,
+		[2]string{"vid", "auto"},
+		[2]string{"idle", "yes"},
+		[2]string{"config", "no"},
+		[2]string{"osd-level", "0"},
+		[2]string{"input-default-bindings", "no"},
+		[2]string{"input-vo-keyboard", "no"},
+		[2]string{"sub-auto", "fuzzy"},
+		[2]string{"sub-codepage", subCodepage},
+		[2]string{"audio-pitch-correction", "yes"},
+		[2]string{"hwdec", string(hwdec)},
+		[2]string{"volume", strconv.FormatFloat(vol, 'f', 2, 64)},
+	)
 	if keepOpen {
 		baseOpts = append(baseOpts, [2]string{"keep-open", "yes"})
 	} else {
@@ -306,15 +332,28 @@ func New(opts ...Options) (*Player, error) {
 			if k == "stream-lavf-o" {
 				customLavfOpts = true
 			}
+			if k == "hwdec" {
+				hwdec = HWDecMode(opt.ExtraOptions[k])
+			}
 			if err := client.SetOptionString(k, opt.ExtraOptions[k]); err != nil {
 				return nil, fmt.Errorf("player: set extra option %s: %w", k, err)
 			}
 		}
 	}
 
-	if opt.LogLevel != "" {
-		if err := client.RequestLogMessages(opt.LogLevel); err != nil {
+	fontSupport := newSubtitleFontSupport(opt, baseOpts)
+	logLevel := opt.LogLevel
+	if fontSupport != nil && fontSupport.hostLogLimit < 40 {
+		logLevel = "info"
+	}
+	if logLevel != "" {
+		if err := client.RequestLogMessages(logLevel); err != nil {
 			return nil, fmt.Errorf("player: request log messages: %w", err)
+		}
+	}
+	if opt.OnLog != nil && platformInitLog != nil {
+		if pref, msg := platformInitLog(); msg != "" {
+			opt.OnLog("info", pref, msg)
 		}
 	}
 
@@ -324,14 +363,19 @@ func New(opts ...Options) (*Player, error) {
 
 	p := &Player{
 		client:           client,
+		subtitleFonts:    fontSupport,
 		opts:             opt,
 		keepOpen:         keepOpen,
 		networkReconnect: networkReconnect,
 		customLavfOpts:   customLavfOpts,
+		configuredHWDec:  hwdec,
 		releaseReady:     make(chan struct{}),
 		defaultHeaders:   maps.Clone(opt.HTTPHeaders),
 		defaultUA:        opt.UserAgent,
 		defaultReferrer:  opt.Referrer,
+		activeHeaders:    maps.Clone(opt.HTTPHeaders),
+		activeUA:         opt.UserAgent,
+		activeReferrer:   opt.Referrer,
 		eventDone:        make(chan struct{}),
 		snap: Snapshot{
 			State:               StateIdle,
@@ -369,6 +413,13 @@ func New(opts ...Options) (*Player, error) {
 	}
 
 	p.power = newPowerGuard(defaultPowerHooks, preventSleep, pauseOnLock, p.pauseIfPlaying)
+	if bg, ok := renderer.(backgroundController); ok {
+		p.power.watchBackground(
+			p.onBackgroundResignActive,
+			func() { p.onBackgroundSuspend(bg) },
+			func() { p.onBackgroundResume(bg) },
+		)
+	}
 	p.publishSnapLocked()
 
 	ok = true
@@ -396,13 +447,24 @@ func (p *Player) Texture() *native.Texture {
 }
 
 // ImageSource returns the ui.ImageSource for the current video frame
-// (*native.Texture on macOS, *ui.Bitmap on Windows). Call it on the UI thread
-// (typically via View(c, p)).
+// (*native.Texture on macOS/iOS, *ui.Bitmap on Windows/Linux, or nil on
+// platforms that render directly via a native platform view such as Android).
+// Call it on the UI thread (typically via View(c, p)).
 func (p *Player) ImageSource() ui.ImageSource {
 	if p == nil || p.renderer == nil {
 		return nil
 	}
 	return p.renderer.ImageSource()
+}
+
+func (p *Player) platformView() ui.PlatformView {
+	if p == nil || p.renderer == nil {
+		return nil
+	}
+	if pv, ok := p.renderer.(platformViewProvider); ok {
+		return pv.PlatformView()
+	}
+	return nil
 }
 
 // FrameSize returns the pixel dimensions of the most recently rendered video
@@ -526,6 +588,17 @@ func (p *Player) Open(target string, opts ...OpenOptions) error {
 }
 
 func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err error) {
+	p.restoreSuspendedHWDecLocked()
+	if useHTTPSBridge {
+		if _, err := parseBridgeTarget(target); err != nil {
+			return false, err
+		}
+		for _, sub := range opt.Subtitles {
+			if _, err := parseBridgeTarget(sub); err != nil {
+				return false, err
+			}
+		}
+	}
 	// Merge default and per-open HTTP configuration, always resetting previous
 	// per-open headers so credentials never leak across opens. Per-open keys
 	// override defaults case-insensitively ("authorization" replaces
@@ -542,8 +615,19 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 	if err := p.applyHTTPConfig(headers, ua, ref); err != nil {
 		return false, err
 	}
+	p.activeHeaders = headers
+	p.activeUA = ua
+	p.activeReferrer = ref
+
+	if p.httpsBridge != nil {
+		p.httpsBridge.ResetSession()
+	}
+	loadTarget, err := p.proxyTargetLocked(target, headers, ua, ref)
+	if err != nil {
+		return false, err
+	}
 	if p.networkReconnect && !p.customLavfOpts {
-		if isHTTPURL(target) {
+		if isHTTPURL(loadTarget) {
 			_ = p.client.SetPropertyString("stream-lavf-o", defaultReconnectLavfOpts)
 		} else {
 			_ = p.client.SetPropertyString("stream-lavf-o", "")
@@ -561,7 +645,18 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 		_ = p.client.SetPropertyString("start", "none")
 	}
 	if len(opt.Subtitles) > 0 {
-		if err := p.client.SetPropertyStringList("sub-files", opt.Subtitles); err != nil {
+		subs := opt.Subtitles
+		if useHTTPSBridge {
+			subs = make([]string, len(opt.Subtitles))
+			for i, s := range opt.Subtitles {
+				proxied, perr := p.proxyTargetLocked(s, headers, ua, ref)
+				if perr != nil {
+					return false, perr
+				}
+				subs[i] = proxied
+			}
+		}
+		if err := p.client.SetPropertyStringList("sub-files", subs); err != nil {
 			return false, err
 		}
 	} else {
@@ -573,6 +668,7 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 	p.ssCache = screenshotCache{}
 	p.statsMeta = statsMetaCache{}
 
+	p.cancelSubtitleFontLocked()
 	p.mu.Lock()
 	p.fileLoaded = false
 	p.resetMediaLocked()
@@ -581,9 +677,9 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 	p.publishSnapLocked()
 	p.mu.Unlock()
 	p.posForce.Store(true)
-	p.lastTarget = target
+	p.lastTarget = loadTarget
 
-	if err := p.client.Command("loadfile", target, "replace"); err != nil {
+	if err := p.client.Command("loadfile", loadTarget, "replace"); err != nil {
 		p.mu.Lock()
 		p.snap.State = StateError
 		p.snap.Err = err
@@ -626,6 +722,7 @@ func (p *Player) Play() error {
 
 // playLocked is Play. Caller holds cmdMu.
 func (p *Player) playLocked() error {
+	p.restoreSuspendedHWDecLocked()
 	p.markVisualDirty()
 	p.ssCache = screenshotCache{}
 	p.mu.RLock()
@@ -698,6 +795,7 @@ func (p *Player) Stop() error {
 		p.statsMetaGen.Add(1)
 		p.ssCache = screenshotCache{}
 		p.statsMeta = statsMetaCache{}
+		p.cancelSubtitleFontLocked()
 		if err := p.client.Command("stop"); err != nil {
 			return err
 		}
@@ -873,6 +971,7 @@ func (p *Player) DisableSubtitleTrack() error {
 // SetSubtitleVisible toggles subtitle rendering without changing the selected track.
 func (p *Player) SetSubtitleVisible(visible bool) error {
 	return p.withCommand(func() error {
+		p.cancelSubtitleFontLocked()
 		p.markVisualDirty()
 		p.ssCache = screenshotCache{}
 		if err := p.client.SetPropertyFlag("sub-visibility", visible); err != nil {
@@ -906,6 +1005,7 @@ func (p *Player) DisableSecondarySubtitleTrack() error {
 // changing the selected secondary track.
 func (p *Player) SetSecondarySubtitleVisible(visible bool) error {
 	return p.withCommand(func() error {
+		p.cancelSubtitleFontLocked()
 		p.markVisualDirty()
 		p.ssCache = screenshotCache{}
 		if err := p.client.SetPropertyFlag("secondary-sub-visibility", visible); err != nil {
@@ -950,7 +1050,11 @@ func (p *Player) AddSubtitleFile(path string, flags ...SubtitleFlag) error {
 		flag = flags[0]
 	}
 	return p.changeTracks(func() error {
-		if err := p.client.Command("sub-add", path, string(flag)); err != nil {
+		subTarget, err := p.proxyTargetLocked(path, p.activeHeaders, p.activeUA, p.activeReferrer)
+		if err != nil {
+			return err
+		}
+		if err := p.client.Command("sub-add", subTarget, string(flag)); err != nil {
 			return err
 		}
 		if flag == SubtitleSelect {
@@ -965,6 +1069,9 @@ func (p *Player) changeTracks(change func() error, redraw bool) error {
 		p.markVisualDirty()
 		p.statsMetaGen.Add(1)
 		p.ssCache = screenshotCache{}
+		if redraw {
+			p.cancelSubtitleFontLocked()
+		}
 		if err := change(); err != nil {
 			return err
 		}
@@ -1004,6 +1111,7 @@ func (p *Player) SetHTTPHeaders(headers map[string]string) error {
 		return ErrClosed
 	}
 	p.defaultHeaders = maps.Clone(headers)
+	p.activeHeaders = maps.Clone(headers)
 	return p.applyHTTPConfig(p.defaultHeaders, p.defaultUA, p.defaultReferrer)
 }
 
@@ -1015,6 +1123,7 @@ func (p *Player) SetUserAgent(ua string) error {
 		return ErrClosed
 	}
 	p.defaultUA = ua
+	p.activeUA = ua
 	return p.applyHTTPConfig(p.defaultHeaders, p.defaultUA, p.defaultReferrer)
 }
 
@@ -1026,6 +1135,7 @@ func (p *Player) SetReferrer(ref string) error {
 		return ErrClosed
 	}
 	p.defaultReferrer = ref
+	p.activeReferrer = ref
 	return p.applyHTTPConfig(p.defaultHeaders, p.defaultUA, p.defaultReferrer)
 }
 
@@ -1035,7 +1145,23 @@ func (p *Player) SetHWDec(mode HWDecMode) error {
 	if mode == "" {
 		mode = defaultHWDec()
 	}
-	return p.SetPropertyString("hwdec", string(mode))
+	return p.withCommand(func() error {
+		p.configuredHWDec = mode
+		if p.hwdecSuspended {
+			if mode == HWDecNone {
+				p.hwdecSuspended = false
+				p.savedHWDec = ""
+				p.needsHWDecReset.Store(false)
+			} else {
+				p.savedHWDec = string(mode)
+				return nil
+			}
+		}
+		p.markVisualDirty()
+		p.statsMetaGen.Add(1)
+		p.ssCache = screenshotCache{}
+		return p.client.SetPropertyString("hwdec", string(mode))
+	})
 }
 
 // CurrentHWDec returns the active hardware decoder reported by libmpv
@@ -1047,10 +1173,20 @@ func (p *Player) CurrentHWDec() string {
 // SetPropertyString is an escape hatch for setting an arbitrary libmpv property.
 func (p *Player) SetPropertyString(name, value string) error {
 	return p.withCommand(func() error {
+		fontOption := name == "sub-font" || name == "sub-fonts-dir" || name == "sub-font-provider"
+		if fontOption || name == "sid" || name == "secondary-sid" || name == "sub-visibility" || name == "secondary-sub-visibility" {
+			p.cancelSubtitleFontLocked()
+		}
 		p.markVisualDirty()
 		p.statsMetaGen.Add(1)
 		p.ssCache = screenshotCache{}
-		return p.client.SetPropertyString(name, value)
+		if err := p.client.SetPropertyString(name, value); err != nil {
+			return err
+		}
+		if fontOption {
+			p.finishSubtitleFontWatchLocked()
+		}
+		return nil
 	})
 }
 
@@ -1061,7 +1197,11 @@ func (p *Player) GetPropertyString(name string) (string, error) {
 	if p.closed.Load() {
 		return "", ErrClosed
 	}
-	return p.client.GetPropertyString(name)
+	value, err := p.client.GetPropertyString(name)
+	if name == "media-title" && p.httpsBridge != nil {
+		value = bridgeDisplayName(value, p.httpsBridge.token)
+	}
+	return value, err
 }
 
 // --- Audio/video & subtitle fine-tuning ---
@@ -1202,6 +1342,7 @@ func (p *Player) Close() error {
 
 	p.cmdMu.Lock()
 	p.closed.Store(true)
+	p.cancelSubtitleFontLocked()
 	p.markVisualDirty()
 	p.statsMetaGen.Add(1)
 	p.ssCache = screenshotCache{}
@@ -1233,8 +1374,43 @@ func (p *Player) destroy() {
 	p.destroyOnce.Do(func() {
 		p.cmdMu.Lock()
 		p.client.TerminateDestroy()
+		if p.httpsBridge != nil {
+			p.httpsBridge.Close()
+			p.httpsBridge = nil
+		}
 		p.cmdMu.Unlock()
 	})
+}
+
+// Android HTTP inputs can redirect to HTTPS or refer to HTTPS HLS resources.
+// Route both schemes through the Go bridge. Caller holds p.cmdMu.
+func (p *Player) proxyTargetLocked(target string, headers map[string]string, ua, ref string) (string, error) {
+	if !useHTTPSBridge || !isHTTPURL(target) {
+		return target, nil
+	}
+	if p.httpsBridge == nil {
+		b, err := newHTTPSBridge(nil)
+		if err != nil {
+			return "", err
+		}
+		p.httpsBridge = b
+	}
+	p.mu.Lock()
+	p.bridgeToken = p.httpsBridge.token
+	p.mu.Unlock()
+	return p.httpsBridge.Register(strings.TrimSpace(target), headers, ua, ref)
+}
+
+// libmpv may substitute its input URL for a missing media or subtitle title.
+func bridgeDisplayName(value, token string) string {
+	if token == "" || !strings.Contains(value, token) {
+		return value
+	}
+	name, _ := externalName(value)
+	if strings.Contains(name, token) {
+		return ""
+	}
+	return name
 }
 
 func (p *Player) onEventGoroutine() bool {
@@ -1321,6 +1497,134 @@ func (p *Player) pauseIfPlaying() {
 	}
 	if p.Snapshot().State == StatePlaying {
 		_ = p.Pause()
+	}
+}
+
+func (p *Player) onBackgroundResignActive() {
+	if p.closing.Load() {
+		return
+	}
+	// iOS begins revoking VideoToolbox sessions (-12911 / -12903) as soon as
+	// willResignActive fires, before didEnterBackground arrives. Tear down the
+	// hardware decoder session immediately so mpv never feeds packets into a
+	// revoked session or skips forward to the next keyframe.
+	p.bgDesired.Store(true)
+	p.needsHWDecReset.Store(true)
+	go p.suspendHWDec()
+}
+
+func (p *Player) onBackgroundSuspend(bg backgroundController) {
+	if p.closing.Load() {
+		return
+	}
+	p.bgDesired.Store(true)
+	p.needsHWDecReset.Store(true)
+	// Synchronously drain any in-flight GPU work and block further background
+	// GPU submissions before returning to the iOS background handler.
+	bg.SetBackground(true)
+	go p.suspendHWDec()
+}
+
+func (p *Player) suspendHWDec() {
+	p.cmdMu.Lock()
+	defer p.cmdMu.Unlock()
+	if p.closed.Load() || !p.bgDesired.Load() || p.hwdecSuspended {
+		return
+	}
+	if p.opts.PauseOnLockScreen == nil || *p.opts.PauseOnLockScreen {
+		state := p.loadSnap().State
+		if state == StatePlaying || state == StateBuffering {
+			_ = p.client.SetPropertyFlag("pause", true)
+		}
+	}
+	p.mu.RLock()
+	loaded := p.fileLoaded
+	p.mu.RUnlock()
+	if !loaded {
+		return
+	}
+	cur, _ := p.client.GetPropertyString("hwdec")
+	if cur == "" {
+		cur = string(p.configuredHWDec)
+	}
+	if cur == "" || cur == string(HWDecNone) {
+		return
+	}
+	p.savedHWDec = cur
+	p.hwdecSuspended = true
+	p.markVisualDirty()
+	p.statsMetaGen.Add(1)
+	p.ssCache = screenshotCache{}
+	// Release the active VideoToolbox session cleanly before iOS invalidates it.
+	_ = p.client.SetPropertyString("hwdec", string(HWDecNone))
+}
+
+func (p *Player) onBackgroundResume(bg backgroundController) {
+	if p.closing.Load() {
+		return
+	}
+	p.bgDesired.Store(false)
+	bg.SetBackground(false)
+	go p.resumeHWDec()
+}
+
+func (p *Player) resumeHWDec() {
+	p.cmdMu.Lock()
+	defer p.cmdMu.Unlock()
+	p.restoreSuspendedHWDecLocked()
+}
+
+// restoreSuspendedHWDecLocked rebuilds the hardware decoder chain after a
+// background transition so VideoToolbox never feeds packets into an
+// OS-invalidated session (-12903). Caller must hold p.cmdMu.
+func (p *Player) restoreSuspendedHWDecLocked() {
+	if p.closed.Load() || p.bgDesired.Load() {
+		return
+	}
+	reset := p.needsHWDecReset.Swap(false)
+	if !p.hwdecSuspended && !reset {
+		return
+	}
+	p.mu.RLock()
+	loaded := p.fileLoaded
+	p.mu.RUnlock()
+
+	if p.hwdecSuspended {
+		restore := p.savedHWDec
+		p.hwdecSuspended = false
+		p.savedHWDec = ""
+		if restore != "" {
+			p.markVisualDirty()
+			p.statsMetaGen.Add(1)
+			p.ssCache = screenshotCache{}
+			_ = p.client.SetPropertyString("hwdec", restore)
+			if p.renderer != nil {
+				p.renderer.RequestRedraw()
+			}
+		}
+		return
+	}
+
+	// Background entered and resumed before suspendHWDec acquired cmdMu;
+	// force a clean hwdec no -> restore cycle so the OS-invalidated
+	// VideoToolbox session is recreated before decoding resumes.
+	if !loaded {
+		return
+	}
+	cur, _ := p.client.GetPropertyString("hwdec")
+	if cur == "" {
+		cur = string(p.configuredHWDec)
+	}
+	if cur == "" || cur == string(HWDecNone) {
+		return
+	}
+	p.markVisualDirty()
+	p.statsMetaGen.Add(1)
+	p.ssCache = screenshotCache{}
+	_ = p.client.SetPropertyString("hwdec", string(HWDecNone))
+	_ = p.client.SetPropertyString("hwdec", cur)
+	if p.renderer != nil {
+		p.renderer.RequestRedraw()
 	}
 }
 
@@ -1456,6 +1760,7 @@ func (p *Player) eventLoop() {
 		close(p.eventDone)
 	}()
 	for {
+		p.flushSubtitleFontLogs()
 		if p.closing.Load() {
 			return
 		}
@@ -1482,13 +1787,18 @@ func (p *Player) eventLoop() {
 		case mpv.EventShutdown:
 			return
 		case mpv.EventLogMessage:
-			if p.opts.OnLog != nil && ev.Data != nil {
+			if ev.Data != nil && (p.opts.OnLog != nil || p.subtitleFonts != nil) {
 				lm := (*mpv.LogMessageEvent)(ev.Data)
-				p.opts.OnLog(
-					mpv.GoString(lm.Level),
-					mpv.GoString(lm.Prefix),
-					strings.TrimRight(mpv.GoString(lm.Text), "\r\n"),
-				)
+				prefix := mpv.GoString(lm.Prefix)
+				msg := strings.TrimRight(mpv.GoString(lm.Text), "\r\n")
+				if p.subtitleFonts != nil && prefix == "sub/ass" {
+					if glyph := missingHanGlyph(msg); glyph != 0 {
+						p.onMissingSubtitleGlyph(glyph)
+					}
+				}
+				if p.opts.OnLog != nil && (p.subtitleFonts == nil || lm.LogLevel <= p.subtitleFonts.hostLogLimit) {
+					p.opts.OnLog(mpv.GoString(lm.Level), prefix, msg)
+				}
 			}
 		case mpv.EventStartFile:
 			p.markVisualDirty()
@@ -1544,6 +1854,11 @@ func (p *Player) eventLoop() {
 }
 
 func (p *Player) handleEndFile(ev *mpv.Event) {
+	if p.subtitleFonts != nil {
+		p.cmdMu.Lock()
+		p.cancelSubtitleFontLocked()
+		p.cmdMu.Unlock()
+	}
 	var endErr error
 	reason := mpv.EndFileEOF
 	if ev.Data != nil {
@@ -1753,7 +2068,7 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 		}
 	case propSubVisibility:
 		if hasFlag {
-			p.snap.SubVisible = *(*int32)(ep.Data) != 0
+			p.snap.SubVisible = *(*int32)(ep.Data) != 0 || p.fontTemporarilyHidden(propSubVisibility)
 			changed, snapDirty, visualDirty = true, true, true
 		}
 	case propSecondarySID:
@@ -1767,7 +2082,7 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 		}
 	case propSecondarySubVis:
 		if hasFlag {
-			p.snap.SecondarySubVisible = *(*int32)(ep.Data) != 0
+			p.snap.SecondarySubVisible = *(*int32)(ep.Data) != 0 || p.fontTemporarilyHidden(propSecondarySubVis)
 			changed, snapDirty, visualDirty = true, true, true
 		}
 	case propTrackListCount:
@@ -1828,7 +2143,7 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 		}
 	case propMediaTitle:
 		if hasStr {
-			p.snap.MediaTitle = mpv.GoString(*(*unsafe.Pointer)(ep.Data))
+			p.snap.MediaTitle = bridgeDisplayName(mpv.GoString(*(*unsafe.Pointer)(ep.Data)), p.bridgeToken)
 			changed, snapDirty = true, true
 		} else if isNone {
 			p.snap.MediaTitle = ""
@@ -1994,6 +2309,12 @@ func (p *Player) refreshTracks() {
 		}
 	}
 	p.mu.Lock()
+	if p.bridgeToken != "" {
+		for i := range tracks {
+			tracks[i].Title = bridgeDisplayName(tracks[i].Title, p.bridgeToken)
+			tracks[i].ExternalFilename = bridgeDisplayName(tracks[i].ExternalFilename, p.bridgeToken)
+		}
+	}
 	p.snap.Tracks = tracks
 	p.snap.AudioTrackID = activeAudio
 	p.snap.SubTrackID = activeSub

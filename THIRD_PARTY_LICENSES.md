@@ -32,12 +32,12 @@ without recompiling the Go application:
   - **macOS:** `Contents/Resources/libmpv.dylib` inside a packaged `.app` bundle
   - **Windows:** `mpv-2.dll` next to the application executable
   - **Linux:** `libmpv.so` next to the application executable (or inside its bundled native library directory)
+  - **iOS:** dynamic `Frameworks/Libmpv.framework/Libmpv` (or override during build via `MYGO_NATIVE_MPV_IOS_XCFRAMEWORK`)
+  - **Android:** `jniLibs/<abi>/libmpv.so` (or override during build via `MYGO_NATIVE_MPV_ANDROID_DIR`)
 
 ### Included Third-Party Libraries in Prebuilt `libmpv`
 
-When `scripts/build-libmpv-macos.sh`, `scripts/build-libmpv-windows.sh`, or
-`scripts/build-libmpv-linux.sh` builds a self-contained `libmpv.dylib`,
-`mpv-2.dll`, or `libmpv.so`, the statically linked libraries include:
+When `scripts/build-libmpv-macos.sh`, `scripts/build-libmpv-ios.sh`, `scripts/build-libmpv-android.sh`, `scripts/build-libmpv-windows.sh`, or `scripts/build-libmpv-linux.sh` builds a self-contained dynamic library, the statically linked libraries include:
 
 - **mpv** — LGPL-2.1-or-later (when built with `-Dgpl=false`)
 - **FFmpeg** (`libavcodec`, `libavformat`, `libavutil`, `libavfilter`, `libswscale`, `libswresample`) — LGPL-2.1-or-later (built without `--enable-gpl`, `--enable-version3`, or `--enable-nonfree`)
@@ -53,6 +53,8 @@ When `scripts/build-libmpv-macos.sh`, `scripts/build-libmpv-windows.sh`, or
 - **libunibreak** — Zlib
 - **libiconv** (static builds where needed) — LGPL-2.1-or-later
 - **zlib** (static builds where needed) — Zlib
+
+Android handles upstream HTTPS with Go's standard library `crypto/tls` (BSD-3-Clause). The Android `libmpv.so` build omits GnuTLS, Nettle, and GMP. It statically links the NDK C++ runtimes `libc++_static` and `libc++abi`, licensed under Apache-2.0 with the LLVM exception. See the upstream [libc++ license](https://github.com/llvm/llvm-project/blob/release/18.x/libcxx/LICENSE.TXT) and [libc++abi license](https://github.com/llvm/llvm-project/blob/release/18.x/libcxxabi/LICENSE.TXT).
 
 See the [shared build script](scripts/build-libmpv-common.sh) and the platform
 scripts above for the dependency source URLs, versions, and configure flags.

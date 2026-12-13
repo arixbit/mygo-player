@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -101,8 +102,16 @@ func resolveLibrary() (string, *ffi.Library, error) {
 	loaderMu.Unlock()
 
 	if p != "" {
+		if runtime.GOOS == "android" && !filepath.IsAbs(p) && !strings.ContainsRune(p, filepath.Separator) {
+			return p, nil, nil
+		}
 		path, err := filepath.Abs(p)
 		return path, nil, err
+	}
+	if platPath, err := preparePlatformLib(); err != nil {
+		return "", nil, err
+	} else if platPath != "" {
+		return platPath, nil, nil
 	}
 	lib := ffi.New("mpv", m).From(dir)
 	path, err := lib.Path()
@@ -132,14 +141,38 @@ func Load() error {
 	}
 	var bound libFuncs
 	var boundSyms libSyms
+	var resolve func(string) uintptr
 	if lib != nil {
 		if err := lib.Bind(&bound); err != nil {
 			return fmt.Errorf("mpv: %w", err)
 		}
 		bindFastSyms(lib, &boundSyms)
-	} else if err := bindPathWithFFIAndSyms(path, &bound, &boundSyms); err != nil {
-		return err
+		resolve = func(name string) uintptr {
+			addr, err := lib.Symbol(name)
+			if err != nil {
+				return 0
+			}
+			return addr
+		}
+	} else if !filepath.IsAbs(path) {
+		r, err := bindPlatformBareLib(path, &bound, &boundSyms)
+		if err != nil {
+			return err
+		}
+		if r == nil {
+			if r, err = bindPathWithFFIAndSymsResolver(path, &bound, &boundSyms); err != nil {
+				return err
+			}
+		}
+		resolve = r
+	} else {
+		r, err := bindPathWithFFIAndSymsResolver(path, &bound, &boundSyms)
+		if err != nil {
+			return err
+		}
+		resolve = r
 	}
+	postLoadPlatform(resolve)
 	// Publish symbols only after a complete, successful bind so a failed
 	// attempt can never leave fns partially populated.
 	fns = bound
@@ -214,6 +247,8 @@ func defaultLibFileName() string {
 	switch runtime.GOOS {
 	case "darwin":
 		return "libmpv.dylib"
+	case "ios":
+		return "Libmpv.framework/Libmpv"
 	case "windows":
 		return "mpv-2.dll"
 	default:
@@ -301,11 +336,16 @@ func bindPathWithFFI(path string, target *libFuncs) error {
 }
 
 func bindPathWithFFIAndSyms(path string, target *libFuncs, fast *libSyms) error {
+	_, err := bindPathWithFFIAndSymsResolver(path, target, fast)
+	return err
+}
+
+func bindPathWithFFIAndSymsResolver(path string, target *libFuncs, fast *libSyms) (func(string) uintptr, error) {
 	if !platformSupported {
-		return fmt.Errorf("mpv: %s/%s: %w", runtime.GOOS, runtime.GOARCH, errors.ErrUnsupported)
+		return nil, fmt.Errorf("mpv: %s/%s: %w", runtime.GOOS, runtime.GOARCH, errors.ErrUnsupported)
 	}
 	if path == "" {
-		return errors.New("mpv: empty library path")
+		return nil, errors.New("mpv: empty library path")
 	}
 
 	envBindMu.Lock()
@@ -314,7 +354,7 @@ func bindPathWithFFIAndSyms(path string, target *libFuncs, fast *libSyms) error 
 	envKey := ffi.EnvVar("mpv")
 	prev, hadPrev := os.LookupEnv(envKey)
 	if err := os.Setenv(envKey, path); err != nil {
-		return fmt.Errorf("mpv: set %s: %w", envKey, err)
+		return nil, fmt.Errorf("mpv: set %s: %w", envKey, err)
 	}
 	defer func() {
 		if hadPrev {
@@ -326,12 +366,18 @@ func bindPathWithFFIAndSyms(path string, target *libFuncs, fast *libSyms) error 
 
 	lib := ffi.New("mpv", nil)
 	if err := lib.Bind(target); err != nil {
-		return fmt.Errorf("mpv: %w", err)
+		return nil, fmt.Errorf("mpv: %w", err)
 	}
 	if fast != nil {
 		bindFastSyms(lib, fast)
 	}
-	return nil
+	return func(name string) uintptr {
+		addr, err := lib.Symbol(name)
+		if err != nil {
+			return 0
+		}
+		return addr
+	}, nil
 }
 
 func checkErr(op string, code int32) error {
