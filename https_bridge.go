@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -55,6 +56,7 @@ type bridgeEntry struct {
 	headers      map[string]string
 	ua, referrer string
 	session      context.Context
+	multiVariant atomic.Bool
 }
 
 // Only registered roots and the HLS references sealed for those roots can be
@@ -64,6 +66,8 @@ type httpsBridge struct {
 	server      *http.Server
 	transport   *http.Transport
 	client      *http.Client
+	probeClient *http.Client
+	isLoading   func() bool
 	childCipher cipher.AEAD
 
 	mu      sync.RWMutex
@@ -145,6 +149,11 @@ func newHTTPSBridge(transport *http.Transport) (*httpsBridge, error) {
 			return nil
 		},
 	}
+	// FFmpeg opens the first segment of every HLS variant during probing.
+	// Limit read-ahead per HTTP/2 stream until tracks have been selected.
+	probeTransport := transport.Clone()
+	probeTransport.HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 256 << 10}
+	b.probeClient = &http.Client{Transport: probeTransport, CheckRedirect: b.client.CheckRedirect}
 	b.server = &http.Server{
 		Handler:           b,
 		ReadHeaderTimeout: 15 * time.Second,
@@ -231,6 +240,7 @@ func (b *httpsBridge) Close() {
 	b.mu.Unlock()
 	_ = b.server.Close()
 	b.transport.CloseIdleConnections()
+	b.probeClient.CloseIdleConnections()
 }
 
 func (b *httpsBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -253,6 +263,7 @@ func (b *httpsBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	client := b.client
 	target, inherit := entry.target, true
 	if sealed, _, child := strings.Cut(tail, "/"); child {
 		ciphertext, err := base64.RawURLEncoding.DecodeString(sealed)
@@ -267,6 +278,9 @@ func (b *httpsBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		inherit = payload[0] == 1
 		target = string(payload[1:])
+		if entry.multiVariant.Load() && b.isLoading != nil && b.isLoading() {
+			client = b.probeClient
+		}
 	}
 
 	ctx, cancel := context.WithCancel(r.Context())
@@ -291,7 +305,7 @@ func (b *httpsBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			upReq.Header.Set(h, v)
 		}
 	}
-	resp, err := b.client.Do(upReq)
+	resp, err := client.Do(upReq)
 	if err != nil {
 		http.Error(w, "upstream request failed", http.StatusBadGateway)
 		return
@@ -317,7 +331,12 @@ func (b *httpsBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // request (or HEAD) needs the complete upstream playlist to describe it.
 func (b *httpsBridge) servePlaylist(w http.ResponseWriter, req *http.Request, original *http.Response, entry *bridgeEntry, inherit bool) bool {
 	resp := original
-	if req.Method == http.MethodHead || original.StatusCode == http.StatusPartialContent {
+	// FFmpeg commonly sends Range: bytes=0-. A 206 can already contain
+	// the entire playlist. Refetch only if we cannot verify its full extent.
+	n := original.ContentLength
+	partial := original.StatusCode == http.StatusPartialContent &&
+		(n <= 0 || original.Header.Get("Content-Range") != fmt.Sprintf("bytes 0-%d/%d", n-1, n))
+	if req.Method == http.MethodHead || partial {
 		full := req.Clone(req.Context())
 		full.Method = http.MethodGet
 		for _, h := range []string{"Range", "If-Range", "If-Modified-Since", "If-None-Match"} {
@@ -362,6 +381,9 @@ func (b *httpsBridge) servePlaylist(w http.ResponseWriter, req *http.Request, or
 		http.Error(w, "could not read complete playlist", http.StatusBadGateway)
 		return true
 	}
+	if bytes.Count(raw, []byte("#EXT-X-STREAM-INF:")) > 1 {
+		entry.multiVariant.Store(true)
+	}
 
 	// Follow the header policy of the actual redirect chain. Returning to
 	// the initial host cannot restore credentials after an off-origin hop.
@@ -371,10 +393,17 @@ func (b *httpsBridge) servePlaylist(w http.ResponseWriter, req *http.Request, or
 			break
 		}
 	}
+	// FFmpeg can retry a normal EOF on a chunked HLS rendition when HTTP
+	// reconnect is enabled. Advertise the rewritten size for GET and HEAD.
+	size := b.writeM3U8(nil, raw, resp.Request.URL, entry, inherit)
+	if entry.session.Err() != nil || req.Context().Err() != nil {
+		return true
+	}
 	copyResponseHeaders(w.Header(), resp.Header)
-	for _, h := range []string{"Content-Encoding", "Content-Range", "Content-Length", "ETag", "Last-Modified", "Content-MD5", "Digest"} {
+	for _, h := range []string{"Content-Encoding", "Content-Range", "ETag", "Last-Modified", "Content-MD5", "Digest"} {
 		w.Header().Del(h)
 	}
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.Header().Set("Accept-Ranges", "none")
 	w.WriteHeader(http.StatusOK)
 	if req.Method != http.MethodHead {
@@ -383,7 +412,10 @@ func (b *httpsBridge) servePlaylist(w http.ResponseWriter, req *http.Request, or
 	return true
 }
 
-func (b *httpsBridge) writeM3U8(w io.Writer, raw []byte, baseURL *url.URL, entry *bridgeEntry, inherit bool) {
+// With a nil writer, measure the same rewrite without buffering the expanded
+// playlist or generating a second set of encrypted child URLs.
+func (b *httpsBridge) writeM3U8(w io.Writer, raw []byte, baseURL *url.URL, entry *bridgeEntry, inherit bool) int64 {
+	var size int64
 	resolveAndProxy := func(rawRef string) string {
 		ref := strings.TrimSpace(rawRef)
 		if ref == "" {
@@ -402,6 +434,12 @@ func (b *httpsBridge) writeM3U8(w io.Writer, raw []byte, baseURL *url.URL, entry
 		// Bind the child to the registered root and its effective credential
 		// policy. The URL and signed upstream query never appear as plaintext.
 		target := abs.String()
+		if w == nil {
+			// The sealed path component contains one policy byte, the URL,
+			// and fixed GCM overhead. Count it separately from the URL wrapper.
+			size += int64(base64.RawURLEncoding.EncodedLen(1 + len(target) + b.childCipher.Overhead()))
+			return b.entryURL(entry.id+"/", abs.Path)
+		}
 		payload := make([]byte, 1, 1+len(target))
 		if inherit && sameOriginHost(baseURL, abs) {
 			payload[0] = 1
@@ -413,11 +451,14 @@ func (b *httpsBridge) writeM3U8(w io.Writer, raw []byte, baseURL *url.URL, entry
 
 	// Write incrementally because a short relative URI may expand to a long
 	// absolute URL. Memory use stays independent of the number of segments.
-	out := bufio.NewWriter(w)
-	defer out.Flush()
+	var out *bufio.Writer
+	if w != nil {
+		out = bufio.NewWriter(w)
+		defer out.Flush()
+	}
 	for line := range bytes.Lines(bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})) {
 		if entry.session.Err() != nil {
-			return
+			return size
 		}
 		text := string(line)
 		trimmed := strings.TrimSpace(text)
@@ -432,10 +473,14 @@ func (b *httpsBridge) writeM3U8(w io.Writer, raw []byte, baseURL *url.URL, entry
 				text += "\n"
 			}
 		}
-		if _, err := out.WriteString(text); err != nil {
-			return
+		if out != nil {
+			if _, err := out.WriteString(text); err != nil {
+				return size
+			}
 		}
+		size += int64(len(text))
 	}
+	return size
 }
 
 func applyEntryHeaders(dst http.Header, headers map[string]string, ua, referrer string) {

@@ -283,6 +283,11 @@ func New(opts ...Options) (*Player, error) {
 		[2]string{"hwdec", string(hwdec)},
 		[2]string{"volume", strconv.FormatFloat(vol, 'f', 2, 64)},
 	)
+	if useHTTPSBridge {
+		// The HLS demuxer sees a fast loopback connection. Avoid fetching
+		// a second segment for every rendition before track selection.
+		baseOpts = append(baseOpts, [2]string{"demuxer-lavf-o", "http_multiple=0"})
+	}
 	if keepOpen {
 		baseOpts = append(baseOpts, [2]string{"keep-open", "yes"})
 	} else {
@@ -1504,6 +1509,7 @@ func (p *Player) proxyTargetLocked(target string, headers map[string]string, ua,
 		if err != nil {
 			return "", err
 		}
+		b.isLoading = func() bool { return p.loadSnap().State == StateLoading }
 		p.httpsBridge = b
 	}
 	p.mu.Lock()
