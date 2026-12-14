@@ -26,7 +26,7 @@ jobs:
           bash -n scripts/build-libmpv-linux.sh
 
       - name: Verify mobilempv native module glue is up to date
-        run: go run github.com/egoist/mygo/cmd/mygo@v0.11.1 native check ./internal/mobilempv
+        run: go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.13 native check ./internal/mobilempv
 
       - name: Vet and build (zero cgo)
         env:

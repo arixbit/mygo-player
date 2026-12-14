@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -56,13 +57,13 @@ type mediaPlayer interface {
 	SetSubtitlePos(pos int) error
 }
 
-// demoApp is the window's state. Every field is read and written on the UI
-// thread: goroutines (file dialogs, the command queue) hand their results
-// over with post.
+// demoApp is the window's state. The UI thread owns its mutable fields.
+// The player notifies the atomic feed and workers post results to the UI.
 type demoApp struct {
 	win    *mygo.Window
+	closed bool
 	p      mediaPlayer
-	canvas func(c *ui.Context) ui.Element
+	canvas func() ui.Element
 	cmds   *commandQueue // nil runs commands at once (tests)
 
 	target  string // what is open (path or URL), "" when nothing is
@@ -70,13 +71,20 @@ type demoApp struct {
 	openGen int    // counts opens, so a finished one only speaks for itself
 	recent  string // local file to add to Open Recent once it plays
 
-	lastActivity time.Time // last pointer movement or key press
-	lastNow      time.Time // c.Now() from the last frame (keeps tests on Tester's clock)
-	chromeShown  bool      // whether the last frame showed the controls
-	hudHot       bool      // pointer or keyboard focus in the control bar
-	focusPlay    bool      // give the play button the focus next frame (Tab)
+	lastActivity     time.Time // last pointer movement or key press
+	feed             stateFeed
+	ctx              *ui.Context
+	cancelTimer      func()
+	deadline         time.Time
+	state            *ui.Signal[displayState]
+	seekData         *ui.Signal[seekMarkers]
+	chrome, dragOver *ui.Signal[bool]
+	position, level  *ui.Signal[float64]
+	play             ui.Element
+	tracks           *ui.Signal[[]player.Track]
+	hudHot           bool // pointer or keyboard focus in the control bar
 
-	speedOpen, audioOpen, subOpen, moreOpen bool // menus open
+	speedOpen, audioOpen, subOpen, moreOpen *ui.Signal[bool] // menus open
 
 	scrubbing     bool
 	scrubPos      float64 // seconds, while dragging or until playback catches up
@@ -103,20 +111,15 @@ type demoApp struct {
 	onFullScreen func() // test hook; nil in production
 
 	lastSubID int64 // subtitle track to bring back when subtitles are turned on
-	lastSpeed float64
-	speedDown bool // the speed last went down (its label rolls down)
-	subPosSet int  // sub-pos last applied, 0 before any
-
-	dark      *ui.Theme // theme of the controls over the picture
-	darkPrefs ui.Preferences
+	subPosSet int   // sub-pos last applied, 0 before any
 
 	shownTitle string // window title last set
 	shownFile  string // represented file last set
 	pending    []ui.Toast
 }
 
-func newDemoApp(p mediaPlayer, canvas func(c *ui.Context) ui.Element) *demoApp {
-	return &demoApp{p: p, canvas: canvas, lastSpeed: 1}
+func newDemoApp(p mediaPlayer, canvas func() ui.Element) *demoApp {
+	return &demoApp{p: p, canvas: canvas}
 }
 
 // commandQueue runs player commands one after another on a goroutine of
@@ -146,8 +149,8 @@ func newCommandQueue() *commandQueue {
 
 func (q *commandQueue) push(key string, fn func()) {
 	q.mu.Lock()
+	defer q.mu.Unlock()
 	if q.stopped {
-		q.mu.Unlock()
 		return
 	}
 	if n := len(q.items); key != "" && n > 0 && q.items[n-1].key == key {
@@ -155,7 +158,6 @@ func (q *commandQueue) push(key string, fn func()) {
 	} else {
 		q.items = append(q.items, command{key, fn})
 	}
-	q.mu.Unlock()
 	select {
 	case q.wake <- struct{}{}:
 	default:
@@ -169,7 +171,10 @@ func (q *commandQueue) stop() {
 		return
 	}
 	q.mu.Lock()
-	q.stopped, q.items = true, nil
+	if !q.stopped {
+		q.stopped, q.items = true, nil
+		close(q.wake)
+	}
 	q.mu.Unlock()
 }
 
@@ -193,6 +198,7 @@ func (q *commandQueue) loop() {
 // thread.
 func (a *demoApp) run(key string, fn func() error, onErr func(error)) {
 	if a.cmds == nil {
+		defer a.feed.changed()
 		if err := fn(); err != nil && onErr != nil {
 			onErr(err)
 		}
@@ -205,50 +211,71 @@ func (a *demoApp) run(key string, fn func() error, onErr func(error)) {
 	})
 }
 
-// post runs fn on the UI thread and redraws, from any goroutine.
-func (a *demoApp) post(fn func()) {
-	if a.win == nil {
-		fn()
+// The player can notify us on any thread, before mount or after teardown.
+// Coalesce bursts, then read the latest snapshot on the subscribing UI thread.
+type stateFeed struct{ active atomic.Pointer[subscription] }
+type subscription struct {
+	ctx     *ui.Context
+	queued  atomic.Bool
+	refresh func()
+}
+
+func (f *stateFeed) changed() {
+	sub := f.active.Load()
+	if sub == nil || sub.queued.Swap(true) {
 		return
 	}
-	a.win.Update(fn)
+	sub.ctx.Post(func() {
+		sub.queued.Store(false)
+		if f.active.Load() == sub {
+			sub.refresh()
+		}
+	})
 }
 
-func (a *demoApp) invalidate() {
+// Commands may finish before the window has mounted its first view.
+func (a *demoApp) post(fn func()) {
+	apply := func() { fn(); a.feed.changed() }
 	if a.win != nil {
-		a.win.Invalidate()
+		a.win.Update(func() {
+			if !a.closed {
+				apply()
+			}
+		})
+		return
+	}
+	if a.cmds == nil {
+		apply()
+		return
+	}
+	if sub := a.feed.active.Load(); sub != nil {
+		sub.ctx.Post(func() {
+			if a.feed.active.Load() == sub {
+				apply()
+			}
+		})
 	}
 }
 
-// notify shows a toast at the next frame. UI thread only.
 func (a *demoApp) notify(t ui.Toast) {
 	a.pending = append(a.pending, t)
-	a.invalidate()
+	a.feed.changed()
 }
 
 func (a *demoApp) fail(title string, err error) {
 	a.notify(ui.Toast{ID: title, Title: title, Description: friendlyError(err), Type: "error", Timeout: 6 * time.Second})
 }
 
-// poke records user activity, which brings the controls back.
-func (a *demoApp) poke(now time.Time) {
-	a.lastActivity = now
-	if !a.chromeShown {
-		a.invalidate()
-	}
-}
-
-// now returns the current UI time: wall clock in a real window, or the last
-// frame's clock in headless tests (Tester advances its own clock).
 func (a *demoApp) now() time.Time {
-	if a.win == nil && !a.lastNow.IsZero() {
-		return a.lastNow
+	if a.ctx != nil {
+		return a.ctx.Now()
 	}
 	return time.Now()
 }
 
 // open plays target, with subtitle files to attach. UI thread only.
 func (a *demoApp) open(target string, subs []string) {
+	defer a.feed.changed()
 	a.openGen++
 	gen := a.openGen
 	a.target, a.opening = target, true
@@ -432,6 +459,7 @@ func (a *demoApp) volume(s player.Snapshot, now time.Time) float64 {
 func (a *demoApp) setVolume(s player.Snapshot, v float64, now time.Time) {
 	v = min(max(v, 0), 100)
 	a.volTarget, a.volHoldUntil = v, now.Add(volumeHold)
+	a.feed.changed()
 	unmute := s.Muted && v > 0
 	a.run("volume", func() error {
 		if err := a.p.SetVolume(v); err != nil {
@@ -446,12 +474,6 @@ func (a *demoApp) setVolume(s player.Snapshot, v float64, now time.Time) {
 
 func (a *demoApp) changeVolume(s player.Snapshot, delta float64, now time.Time) {
 	a.setVolume(s, a.volume(s, now)+delta, now)
-}
-
-// silent reports whether nothing is heard: muted, or at volume 0. The mute
-// button then offers to unmute, and does.
-func (a *demoApp) silent(s player.Snapshot, now time.Time) bool {
-	return s.Muted || a.volume(s, now) <= 0
 }
 
 func (a *demoApp) toggleMute(s player.Snapshot, now time.Time) {
@@ -481,6 +503,7 @@ func (a *demoApp) subtitlesShown(s player.Snapshot, now time.Time) bool {
 func (a *demoApp) runSubtitles(on bool, now time.Time, fn func() error) {
 	a.subWant, a.subPending = on, a.subPending+1
 	a.subHoldUntil = now.Add(subtitleHold)
+	a.feed.changed()
 	a.run("", func() error {
 		err := fn()
 		a.post(func() {
@@ -541,7 +564,9 @@ func (a *demoApp) toggleFullScreen() {
 	}
 }
 
-func (a *demoApp) anyMenuOpen() bool { return a.speedOpen || a.audioOpen || a.subOpen || a.moreOpen }
+func (a *demoApp) anyMenuOpen() bool {
+	return a.speedOpen.Get() || a.audioOpen.Get() || a.subOpen.Get() || a.moreOpen.Get()
+}
 
 // syncWindow names the window after what plays, and tells the system which
 // file it shows (the macOS title bar's proxy icon).

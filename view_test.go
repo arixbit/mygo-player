@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/native"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -95,8 +97,8 @@ func TestViewSamplesHighRateVideoBetweenNotifications(t *testing.T) {
 	const tick = time.Second / 60
 	r := &pacedTestRenderer{now: time.Unix(1, 0)}
 	p := &Player{renderer: r, snap: Snapshot{State: StatePlaying}}
-	var hidden bool
-	tt := ui.NewTester(func(c *ui.Context) { View(c, p).Fill().Hidden(hidden) }, 8, 8)
+	hidden := ui.NewSignal(false)
+	tt := ui.NewTester(func() { View(p).Style(style.Size(style.Fill)).Hidden(hidden) }, 8, 8)
 
 	for i := range 61 {
 		r.now = r.now.Add(tick)
@@ -114,7 +116,7 @@ func TestViewSamplesHighRateVideoBetweenNotifications(t *testing.T) {
 
 	r.now = r.now.Add(3 * tick)
 	tt.Advance(tick)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("stalled producer kept requesting window frames")
 	}
 
@@ -124,22 +126,22 @@ func TestViewSamplesHighRateVideoBetweenNotifications(t *testing.T) {
 		p.notifyFrame()
 		tt.Advance(tick)
 	}
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("window did not resume sampling when surfaces arrived again")
 	}
-	hidden = true
+	hidden.Set(true)
 	p.notifyFrame()
 	tt.Advance(tick)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("hidden video kept requesting window frames")
 	}
-	hidden = false
+	hidden.Set(false)
 	for _, state := range []State{StatePaused, StateBuffering} {
 		p.snap.State = state
 		p.publishSnapLocked()
 		p.notifyFrame()
 		tt.Advance(tick)
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Fatalf("window still animating while %v", state)
 		}
 	}
@@ -152,7 +154,7 @@ func TestViewSamplesHighRateVideoBetweenNotifications(t *testing.T) {
 		p.notifyFrame()
 		tt.Advance(time.Second / 24)
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("24 fps video kept requesting window frames")
 	}
 }
@@ -172,8 +174,8 @@ func makeSplitBitmap(w, h int, top, bottom color.RGBA) *ui.Bitmap {
 }
 
 func TestViewNilPlayer(t *testing.T) {
-	tt := ui.NewTester(func(c *ui.Context) {
-		View(c, nil).Fill()
+	tt := ui.NewTester(func() {
+		View(nil).Style(style.Size(style.Fill))
 	}, 120, 80)
 	tt.Frame()
 
@@ -199,8 +201,8 @@ func TestViewBindsInvalidateHook(t *testing.T) {
 		snap:     Snapshot{State: StatePlaying},
 	}
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		View(c, p).Fill()
+	tt := ui.NewTester(func() {
+		View(p).Style(style.Size(style.Fill))
 	}, 160, 120)
 	tt.Frame()
 
@@ -208,20 +210,180 @@ func TestViewBindsInvalidateHook(t *testing.T) {
 	hasInv := p.invalidate != nil
 	p.mu.RUnlock()
 	if !hasInv {
-		t.Fatal("expected View to bind window Invalidate hook onto Player")
+		t.Fatal("expected View to bind view repaint hook onto Player")
 	}
-	if tt.FramePending() {
-		t.Fatal("expected FramePending() == false immediately after Frame()")
+	if tt.FrameRequested() {
+		t.Fatal("expected FrameRequested() == false immediately after Frame()")
 	}
 
 	p.notifyFrame()
-	if !tt.FramePending() {
-		t.Fatal("expected p.notifyFrame() to trigger window Invalidate (FramePending() == true)")
+	if !tt.FrameRequested() {
+		t.Fatal("expected p.notifyFrame() to trigger view repaint (FrameRequested() == true)")
 	}
 
 	tt.Frame()
-	if tt.FramePending() {
-		t.Fatal("expected FramePending() == false after settling invalidated frame")
+	if tt.FrameRequested() {
+		t.Fatal("expected FrameRequested() == false after settling invalidated frame")
+	}
+}
+
+func TestViewCleanupAndReplacement(t *testing.T) {
+	r := &stubRenderer{}
+	p := &Player{renderer: r}
+	view := func() { View(p).Style(style.Size(style.Fill)) }
+	old := ui.NewTester(view, 8, 8)
+	stale := p.invalidate
+	stale() // queued before replacement
+	current := ui.NewTester(view, 16, 16)
+	old.Frame()
+	if w, h, _ := r.lastViewport(); w != 16 || h != 16 {
+		t.Fatalf("queued callback restored stale viewport %dx%d", w, h)
+	}
+	old.Resize(12, 12)
+	if w, h, _ := r.lastViewport(); w != 16 || h != 16 {
+		t.Fatalf("old resize restored stale viewport %dx%d", w, h)
+	}
+	old.Close()
+	stale()
+	if old.FrameRequested() {
+		t.Fatal("detached callback posted to old window")
+	}
+	p.notifyFrame()
+	if !current.FrameRequested() {
+		t.Fatal("old cleanup detached the new window")
+	}
+	current.Frame()
+	last := p.invalidate
+	current.Close()
+	if p.invalidate != nil {
+		t.Fatal("closed window left its repaint hook on the player")
+	}
+	last()
+	p.notifyFrame()
+	if current.FrameRequested() {
+		t.Fatal("notification posted after cleanup")
+	}
+}
+
+type windowTextureRenderer struct {
+	stubRenderer
+	tex   *native.Texture
+	reads int
+}
+
+func (r *windowTextureRenderer) needsWindowFrame() bool { return true }
+
+func (r *windowTextureRenderer) windowImageSource() ui.ImageSource {
+	r.reads++
+	return r.tex
+}
+
+func TestViewSamplesWindowTexture(t *testing.T) {
+	// As on iOS, the window source differs from the public ImageSource.
+	// Clear wakes only watchers registered through Texture.Frame.
+	r := &windowTextureRenderer{tex: native.NewTexture()}
+	p := &Player{renderer: r}
+	tt := ui.NewTester(func() { View(p).Style(style.Size(style.Fill)) }, 8, 8)
+	defer tt.Close()
+	for range 2 {
+		if tt.FrameRequested() {
+			t.Fatal("idle texture kept the window awake")
+		}
+		r.tex.Clear()
+		if !tt.FrameRequested() {
+			t.Fatal("window texture was not sampled")
+		}
+		tt.Frame()
+	}
+}
+
+func TestViewReplacedTextureWatcher(t *testing.T) {
+	r := &windowTextureRenderer{tex: native.NewTexture()}
+	p := &Player{renderer: r, snap: Snapshot{State: StatePlaying}}
+	view := func() { View(p).Style(style.Size(style.Fill)) }
+	old := ui.NewTester(view, 8, 8)
+	defer old.Close()
+	current := ui.NewTester(view, 16, 16)
+	// The texture watcher may repaint the older window using the public
+	// source, without going through the iOS sampling acknowledgement.
+	blue := color.RGBA{B: 255, A: 255}
+	r.setSource(makeSplitBitmap(8, 8, blue, blue), 8, 8)
+	r.tex.Clear()
+	current.Frame()
+	_, _, before := r.lastViewport()
+	reads := r.reads
+	old.Frame()
+	if old.FrameRequested() || !current.FrameRequested() {
+		t.Error("only the latest view should request continued high-rate sampling")
+	}
+	if r.reads != reads {
+		t.Error("old texture watcher used the owner's sampling acknowledgement")
+	}
+	if got := old.Image().RGBAAt(4, 4); got != blue {
+		t.Errorf("older window painted %v, want shared source %v", got, blue)
+	}
+	if w, h, calls := r.lastViewport(); w != 16 || h != 16 || calls != before {
+		t.Errorf("old texture watcher changed viewport to %dx%d, calls %d -> %d", w, h, before, calls)
+	}
+	current.Close()
+	old.Resize(24, 24)
+	if got := old.Image().RGBAAt(12, 12); got != blue {
+		t.Errorf("lost shared frame after owner closed: %v", got)
+	}
+	if _, _, calls := r.lastViewport(); calls != before {
+		t.Error("inactive view took ownership after active window closed")
+	}
+}
+
+func TestViewUnmountClearsBinding(t *testing.T) {
+	p := &Player{renderer: &stubRenderer{}}
+	mounted := ui.NewSignal(true)
+	tt := ui.NewTester(func() {
+		ui.Show(mounted, func() { View(p).Style(style.Size(style.Fill)) })
+	}, 16, 16)
+	defer tt.Close()
+	stale := p.invalidate
+	mounted.Set(false)
+	tt.Frame()
+	if p.invalidate != nil {
+		t.Fatal("unmounted view kept its repaint callback")
+	}
+	mounted.Set(true)
+	tt.Frame()
+	stale()
+	if tt.FrameRequested() {
+		t.Fatal("stale callback posted after remount")
+	}
+	p.notifyFrame()
+	if !tt.FrameRequested() {
+		t.Fatal("remounted view lost its repaint callback")
+	}
+}
+
+func TestViewRadiusClipsVideo(t *testing.T) {
+	red := color.RGBA{R: 255, A: 255}
+	green := color.RGBA{G: 255, A: 255}
+	r := &stubRenderer{}
+	p := &Player{renderer: r}
+	tt := ui.NewTester(func() {
+		ui.Box().Style(style.Size(style.Fill), style.Background(style.RGB(0, 255, 0))).Children(func() {
+			View(p).Style(style.Size(style.Fill), style.Radius(12))
+		})
+	}, 32, 32)
+	defer tt.Close()
+	for _, want := range []color.RGBA{red, {B: 255, A: 255}} {
+		r.setSource(makeSplitBitmap(32, 32, want, want), 32, 32)
+		p.notifyFrame()
+		tt.Frame()
+		img := tt.Image()
+		if got := img.RGBAAt(16, 16); got != want {
+			t.Fatalf("center = %v, want %v", got, want)
+		}
+		for _, pt := range [][2]int{{0, 0}, {31, 0}, {0, 31}, {31, 31}} {
+			if got := img.RGBAAt(pt[0], pt[1]); got != green {
+				t.Fatalf("corner %v = %v, want background %v", pt, got, green)
+			}
+		}
 	}
 }
 
@@ -233,8 +395,8 @@ func TestViewReportsPhysicalViewportSizeEvenPixels(t *testing.T) {
 	}
 
 	// Start with odd logical dimensions at 1x scale: 161x121 -> 160x120.
-	tt := ui.NewTester(func(c *ui.Context) {
-		View(c, p).Fill()
+	tt := ui.NewTester(func() {
+		View(p).Style(style.Size(style.Fill))
 	}, 161, 121)
 	tt.Frame()
 
@@ -244,7 +406,7 @@ func TestViewReportsPhysicalViewportSizeEvenPixels(t *testing.T) {
 	}
 
 	// HiDPI 2x scale: 160x120 DIP -> 320x240 physical pixels.
-	tt.SetSize(160, 120)
+	tt.Resize(160, 120)
 	tt.SetScale(2.0)
 	tt.Frame()
 
@@ -254,7 +416,7 @@ func TestViewReportsPhysicalViewportSizeEvenPixels(t *testing.T) {
 	}
 
 	// Fractional DPI 1.25x on 100x80 DIP -> 125x100 -> rounded down to even 124x100.
-	tt.SetSize(100, 80)
+	tt.Resize(100, 80)
 	tt.SetScale(1.25)
 	tt.Frame()
 
@@ -271,9 +433,9 @@ func TestViewZeroSizeDoesNotReportViewport(t *testing.T) {
 		snap:     Snapshot{State: StatePlaying},
 	}
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Box(c).Fill().Children(func() {
-			View(c, p).Width(0).Height(0)
+	tt := ui.NewTester(func() {
+		ui.Box().Style(style.Size(style.Fill)).Children(func() {
+			View(p).Style(style.Width(0), style.Height(0))
 		})
 	}, 160, 120)
 	tt.Frame()
@@ -294,11 +456,11 @@ func TestViewOverlayCompositing(t *testing.T) {
 		snap:     Snapshot{State: StatePlaying},
 	}
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Box(c).Fill().Children(func() {
-			View(c, p).Fill()
-			ui.Box(c).Absolute().Left(70).Top(50).Width(20).Height(20).Background(ui.RGB(0, 255, 0))
-			ui.Text(c, "Overlay HUD").Absolute().Left(8).Top(8).TextColor(ui.RGB(255, 255, 255))
+	tt := ui.NewTester(func() {
+		ui.Box().Style(style.Size(style.Fill)).Children(func() {
+			View(p).Style(style.Size(style.Fill))
+			ui.Box().Style(style.Position(style.Absolute), style.Left(70), style.Top(50), style.Width(20), style.Height(20), style.Background(style.RGB(0, 255, 0)))
+			ui.Text("Overlay HUD").Style(style.Position(style.Absolute), style.Left(8), style.Top(8), style.TextColor(style.RGB(255, 255, 255)))
 		})
 	}, 160, 120)
 	tt.Frame()
@@ -323,8 +485,8 @@ func TestViewOverlayCompositing(t *testing.T) {
 	// Swap frame to inverted colors, notify UI, and confirm frame + overlay re-composite cleanly.
 	stub.setSource(makeSplitBitmap(160, 120, blue, red), 160, 120)
 	p.notifyFrame()
-	if !tt.FramePending() {
-		t.Fatal("expected FramePending() after frame update")
+	if !tt.FrameRequested() {
+		t.Fatal("expected FrameRequested() after frame update")
 	}
 	tt.Frame()
 
@@ -346,8 +508,8 @@ func TestViewOverlayCompositing(t *testing.T) {
 func TestViewIdleAndClosedPlayerNoPanic(t *testing.T) {
 	t.Run("idle without renderer", func(t *testing.T) {
 		p := &Player{snap: Snapshot{State: StateIdle}}
-		tt := ui.NewTester(func(c *ui.Context) {
-			View(c, p).Fill()
+		tt := ui.NewTester(func() {
+			View(p).Style(style.Size(style.Fill))
 		}, 120, 80)
 		tt.Frame()
 
@@ -363,8 +525,8 @@ func TestViewIdleAndClosedPlayerNoPanic(t *testing.T) {
 			renderer: stub,
 			snap:     Snapshot{State: StateIdle},
 		}
-		tt := ui.NewTester(func(c *ui.Context) {
-			View(c, p).Fill()
+		tt := ui.NewTester(func() {
+			View(p).Style(style.Size(style.Fill))
 		}, 120, 80)
 		tt.Frame()
 
@@ -386,8 +548,8 @@ func TestViewIdleAndClosedPlayerNoPanic(t *testing.T) {
 		p.closing.Store(true)
 		p.closed.Store(true)
 
-		tt := ui.NewTester(func(c *ui.Context) {
-			View(c, p).Fill()
+		tt := ui.NewTester(func() {
+			View(p).Style(style.Size(style.Fill))
 		}, 120, 80)
 		tt.Frame()
 
@@ -395,7 +557,7 @@ func TestViewIdleAndClosedPlayerNoPanic(t *testing.T) {
 			t.Fatalf("closed player called SetViewportSize(%d,%d) %d times, want 0", w, h, calls)
 		}
 		p.notifyFrame()
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Fatal("closed player notifyFrame() should not invalidate window")
 		}
 	})
@@ -419,18 +581,18 @@ func TestViewPlatformViewBranch(t *testing.T) {
 		snap:     Snapshot{State: StatePlaying},
 	}
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		View(c, p).Fill()
+	tt := ui.NewTester(func() {
+		View(p).Style(style.Size(style.Fill))
 	}, 160, 90)
 	tt.Frame()
 
 	// Platform-view-backed renderers (Android zero-copy SurfaceView) bind the
-	// invalidate hook and render via ui.NativeView rather than ui.Image.
+	// invalidate hook and render via ui.NativeView without sampling an image.
 	if _, _, calls := stub.lastViewport(); calls != 0 {
-		t.Fatalf("platform view renderer should not call SetViewportSize via ui.Image Draw, got %d calls", calls)
+		t.Fatalf("platform view renderer should not call SetViewportSize via Draw, got %d calls", calls)
 	}
 	p.notifyFrame()
-	if !tt.FramePending() {
-		t.Fatal("notifyFrame() did not trigger window Invalidate for platform view renderer")
+	if !tt.FrameRequested() {
+		t.Fatal("notifyFrame() did not trigger view repaint for platform view renderer")
 	}
 }

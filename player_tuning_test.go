@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -210,7 +211,7 @@ func TestVideoRotateCoalescedPropertyChanges(t *testing.T) {
 
 func TestTuningPanscanFillsSquareView(t *testing.T) {
 	ffmpeg := requireLibMPVAndFFmpeg(t)
-	// Fit(ui.Cover) preserves libmpv's letterboxing of a 2:1 clip in a
+	// View preserves libmpv's letterboxing of a 2:1 clip in a
 	// square View. SetPanscan(1.0) crops the picture to fill the square.
 	clip := genClip(t, ffmpeg, "red-2x1.mkv", clipSpec{dur: 5, w: 240, h: 120, color: "red"})
 	p := newTestPlayer(t, Options{})
@@ -221,9 +222,14 @@ func TestTuningPanscanFillsSquareView(t *testing.T) {
 		w, h := p.FrameSize()
 		return p.FramesRendered() > 0 && w > 0 && h > 0
 	})
-	tt := ui.NewTester(func(c *ui.Context) {
-		View(c, p).Fill().Fit(ui.Cover)
-	}, 120, 120)
+	view := func() { View(p).Style(style.Size(style.Fill)) }
+	var mirror *ui.Tester
+	if p.Texture() != nil {
+		mirror = ui.NewTester(view, 80, 80)
+		defer mirror.Close()
+	}
+	tt := ui.NewTester(view, 120, 120)
+	defer tt.Close()
 	isRed := func(x, y int) bool {
 		c := tt.Image().RGBAAt(x, y)
 		return c.R >= 180 && c.G <= 60 && c.B <= 60
@@ -236,6 +242,12 @@ func TestTuningPanscanFillsSquareView(t *testing.T) {
 		tt.Frame()
 		return isBlack(60, 5) && isRed(60, 60)
 	})
+	if mirror != nil {
+		mirror.Resize(90, 90)
+		if got := mirror.Image().RGBAAt(45, 45); got.R < 180 {
+			t.Fatalf("older GPU view lost the shared frame on resize: %v", got)
+		}
+	}
 	if err := p.SetPanscan(1.0); err != nil {
 		t.Fatalf("SetPanscan(1.0): %v", err)
 	}
@@ -246,6 +258,13 @@ func TestTuningPanscanFillsSquareView(t *testing.T) {
 		tt.Frame()
 		return isRed(60, 5) && isRed(60, 115) && isRed(60, 60)
 	})
+	if mirror != nil {
+		// Present wakes the previous texture watcher without a Player callback.
+		mirror.Frame()
+		if got := mirror.Image().RGBAAt(45, 5); got.R < 180 {
+			t.Fatalf("older GPU view missed the shared panscan frame: %v", got)
+		}
+	}
 	c := tt.Image().RGBAAt(60, 5)
 	t.Logf("top pixel after SetPanscan(1.0): (%d,%d,%d,%d)", c.R, c.G, c.B, c.A)
 	if err := p.SetPropertyString("panscan", "0.25"); err != nil {

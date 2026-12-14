@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	player "github.com/arixbit/mygo-player"
@@ -156,8 +157,9 @@ func (f *fakePlayer) AddSubtitleFile(path string, _ ...player.SubtitleFlag) erro
 func newTestApp(t *testing.T, w, h int) (*demoApp, *fakePlayer, *ui.Tester) {
 	t.Helper()
 	f := newFakePlayer()
-	a := newDemoApp(f, func(c *ui.Context) ui.Element { return ui.Box(c).Background(stageBlack) })
-	tt := ui.NewTester(a.view, w, h)
+	a := newDemoApp(f, func() ui.Element { return ui.Box().Style(style.Background(stageBlack)) })
+	tt := ui.NewTester(a.view, float32(w), float32(h))
+	t.Cleanup(tt.Close)
 	tt.Frame()
 	return a, f, tt
 }
@@ -165,7 +167,7 @@ func newTestApp(t *testing.T, w, h int) (*demoApp, *fakePlayer, *ui.Tester) {
 // visible reports whether assistive technology (and so the user) can reach
 // a control named name.
 func visible(tt *ui.Tester, name string) bool {
-	_, ok := tt.Access(name)
+	_, ok := tt.AccessNamed(name)
 	return ok
 }
 
@@ -194,7 +196,7 @@ func TestIdleShowsOnlyTheWelcome(t *testing.T) {
 			t.Errorf("%q shows with nothing open", name)
 		}
 	}
-	if a.chromeShown {
+	if a.chrome.Peek() {
 		t.Error("controls show with nothing open")
 	}
 	snapshot(t, tt, "idle-light")
@@ -207,26 +209,26 @@ func TestControlsHideWhilePlayingAndComeBack(t *testing.T) {
 	a, _, tt := newTestApp(t, 960, 600)
 	a.open("/movies/movie.mkv", nil)
 	tt.Frame()
-	if !visible(tt, "Pause") || !a.chromeShown {
+	if !visible(tt, "Pause") || !a.chrome.Peek() {
 		t.Fatal("controls should show right after opening")
 	}
 	if tt.HasText("Drop a Video Here") {
 		tt.Advance(time.Second) // let the welcome card finish leaving
 	}
 	snapshot(t, tt, "playing")
-	tt.Move(300, 200)
+	tt.MoveTo(ui.Point{X: 300, Y: 200})
 	tt.Advance(hideChromeAfter + time.Second)
-	if a.chromeShown || visible(tt, "Pause") {
+	if a.chrome.Peek() || visible(tt, "Pause") {
 		t.Fatal("controls should hide after a while of playing")
 	}
-	t.Logf("chrome %v hover %v cursor %v none %v", a.chromeShown, a.hudHot, tt.Cursor(), ui.CursorNone)
-	if tt.Cursor() != ui.CursorNone {
+	t.Logf("chrome %v hover %v cursor %v none %v", a.chrome.Peek(), a.hudHot, tt.Cursor(), style.CursorNone)
+	if tt.Cursor() != style.CursorNone {
 		t.Errorf("cursor = %v, want hidden over the playing video", tt.Cursor())
 	}
 	snapshot(t, tt, "playing-hidden")
-	tt.Move(400, 300)
-	tt.Move(410, 300)
-	if !a.chromeShown || !visible(tt, "Pause") {
+	tt.MoveTo(ui.Point{X: 400, Y: 300})
+	tt.MoveTo(ui.Point{X: 410, Y: 300})
+	if !a.chrome.Peek() || !visible(tt, "Pause") {
 		t.Fatal("moving the pointer should bring the controls back")
 	}
 }
@@ -244,30 +246,36 @@ func TestSubtitleFontNotice(t *testing.T) {
 	}
 	idle := f.snap.SubtitleFontStatus
 	f.snap.SubtitleFontStatus = player.SubtitleFontNeedsDownload
+	a.feed.changed()
 	tt.Frame()
-	if !tt.HasText("Chinese subtitle font needed") || a.chromeShown {
+	if !tt.HasText("Chinese subtitle font needed") || a.chrome.Peek() {
 		t.Fatal("missing font should be reported even with playback controls hidden")
 	}
 	for _, action := range []string{download, retry} {
-		info, ok := tt.Access(action)
+		info, ok := tt.AccessNamed(action)
 		if !ok || info.Bounds.X < 0 || info.Bounds.X+info.Bounds.W > 320 || info.Bounds.H < 44 {
 			t.Fatalf("%q not reachable on a narrow screen: %+v", action, info)
 		}
 		snapshot(t, tt, "subtitle-font-"+strings.ToLower(strings.Fields(action)[0]))
 		x, y := info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2
-		tt.FingerDown(x, y)
-		tt.FingerUp(x, y)
+		tt.FingerDown(ui.Point{X: x, Y: y})
+		tt.FingerUp(ui.Point{X: x, Y: y})
 		tt.Frame()
+		if a.chrome.Peek() {
+			t.Fatal("font action should not reveal hidden playback controls")
+		}
 		if !tt.HasText("Preparing subtitle font…") || visible(tt, download) || visible(tt, retry) {
 			t.Fatalf("unexpected download state: %q", tt.Texts())
 		}
 		f.snap.SubtitleFontStatus = player.SubtitleFontFailed
+		a.feed.changed()
 		tt.Frame()
 		if !tt.HasText("Subtitle font download failed") {
 			t.Fatal("missing failure feedback")
 		}
 	}
 	f.snap.SubtitleFontStatus = idle
+	a.feed.changed()
 	tt.Frame()
 	if f.downloads != 2 || visible(tt, download) || visible(tt, retry) || tt.HasText("Preparing subtitle font…") {
 		t.Fatalf("after completion: %d downloads, %q", f.downloads, tt.Texts())
@@ -368,7 +376,7 @@ func TestUnmuteAtZeroIsAudible(t *testing.T) {
 func TestDroppingFiles(t *testing.T) {
 	a, f, tt := newTestApp(t, 960, 600)
 
-	tt.DropFiles(480, 300, "/movies/movie.en.srt")
+	tt.DropFiles(ui.Point{X: 480, Y: 300}, "/movies/movie.en.srt")
 	if len(f.opened) != 0 || len(f.added) != 0 {
 		t.Fatal("a subtitle file alone should not open anything when idle")
 	}
@@ -377,13 +385,13 @@ func TestDroppingFiles(t *testing.T) {
 		t.Errorf("no hint after dropping subtitles on an empty window: %q", tt.Texts())
 	}
 
-	tt.DropFiles(480, 300, "/movies/movie.en.srt", "/movies/movie.mkv")
+	tt.DropFiles(ui.Point{X: 480, Y: 300}, "/movies/movie.en.srt", "/movies/movie.mkv")
 	if len(f.opened) != 1 || f.opened[0] != "/movies/movie.mkv" || len(f.openSubs[0]) != 1 {
 		t.Fatalf("video and subtitles dropped together: opened %v with %v", f.opened, f.openSubs)
 	}
 	tt.Frame()
 
-	tt.DropFiles(480, 300, "/movies/extra.ass")
+	tt.DropFiles(ui.Point{X: 480, Y: 300}, "/movies/extra.ass")
 	if len(f.opened) != 1 || len(f.added) != 1 {
 		t.Fatalf("subtitles dropped on a playing video should be added: opened %v added %v", f.opened, f.added)
 	}
@@ -396,7 +404,7 @@ func TestErrorsDoNotBlock(t *testing.T) {
 	a, f, tt := newTestApp(t, 960, 600)
 	a.open("/movies/movie.mkv", nil)
 	f.addErr = errors.New("unsupported format")
-	tt.DropFiles(480, 300, "/movies/broken.sub")
+	tt.DropFiles(ui.Point{X: 480, Y: 300}, "/movies/broken.sub")
 	tt.Frame()
 	if !tt.HasText("Couldn’t add “broken.sub”") || !visible(tt, "Pause") {
 		t.Errorf("a subtitle error should be a toast over the still-usable player: %q", tt.Texts())
@@ -420,18 +428,18 @@ func TestSeekBarHoldsWhereItWasLetGo(t *testing.T) {
 	a, f, tt := newTestApp(t, 960, 600)
 	a.open("/movies/movie.mkv", nil)
 	tt.Frame()
-	info, ok := tt.Access("Playback position")
+	info, ok := tt.AccessNamed("Playback position")
 	if !ok {
 		t.Fatal("no seek bar")
 	}
 	b := info.Bounds
 	y := b.Y + b.H/2
-	tt.Press(b.X+6, y)
+	tt.Press(ui.Point{X: b.X + 6, Y: y}, 0)
+	// MoveTo advances the tester by one 16 ms frame per sample.
 	for i := 1; i <= 10; i++ {
-		tt.Move(b.X+6+float32(i)*(b.W-12)*0.075, y) // drag to 75%
-		tt.Advance(16 * time.Millisecond)
+		tt.MoveTo(ui.Point{X: b.X + 6 + float32(i)*(b.W-12)*0.075, Y: y}) // drag to 75%
 	}
-	tt.Release(b.X+6+(b.W-12)*0.75, y)
+	tt.Release(ui.Point{X: b.X + 6 + (b.W-12)*0.75, Y: y})
 	tt.Frame()
 	if len(f.seeks) == 0 {
 		t.Fatal("dragging the seek bar did not seek")
@@ -448,6 +456,7 @@ func TestSeekBarHoldsWhereItWasLetGo(t *testing.T) {
 		t.Errorf("elapsed time should show where the bar was let go: %q", tt.Texts())
 	}
 	f.snap.Position = last
+	a.feed.changed()
 	tt.Advance(seekHold + 100*time.Millisecond)
 	if !a.holdUntil.IsZero() || a.scrubbing {
 		t.Error("hold should end once playback catches up")
@@ -480,8 +489,9 @@ func TestNarrowWindowDropsWhatDoesNotFit(t *testing.T) {
 
 func TestReduceMotionStillWorks(t *testing.T) {
 	f := newFakePlayer()
-	a := newDemoApp(f, func(c *ui.Context) ui.Element { return ui.Box(c).Background(stageBlack) })
+	a := newDemoApp(f, func() ui.Element { return ui.Box().Style(style.Background(stageBlack)) })
 	tt := ui.NewTesterWith(a.view, 960, 600, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true, ReduceTransparency: true, TextScale: 1}})
+	t.Cleanup(tt.Close)
 	tt.Frame()
 	a.open("/movies/movie.mkv", nil)
 	tt.Frame()
@@ -556,61 +566,64 @@ func TestPictureClickPausesImmediatelyAndDoubleClickUndoes(t *testing.T) {
 	tt.Frame()
 
 	// Single click pauses immediately (zero wait) without toggling full screen.
-	tt.ClickAt(480, 200)
+	tt.ClickAt(ui.Point{X: 480, Y: 200})
 	if !f.snap.Paused || fsCount != 0 {
 		t.Fatalf("single click on playing video: paused=%v fs=%d, want true/0", f.snap.Paused, fsCount)
 	}
 	tt.Advance(time.Second) // past double-click interval
 	// Another single click resumes immediately.
-	tt.ClickAt(480, 200)
+	tt.ClickAt(ui.Point{X: 480, Y: 200})
 	if f.snap.Paused || fsCount != 0 {
 		t.Fatalf("single click on paused video: paused=%v fs=%d, want false/0", f.snap.Paused, fsCount)
 	}
 
+	// ClickAt always reports one click. Supply the platform click count
+	// explicitly, including after a cancellation or a change of media.
 	// Fast double click on playing video: pauses on click 1, undoes on click 2 + toggles full screen.
 	tt.Advance(time.Second)
-	tt.ClickAt(480, 200)
+	tt.ClickAt(ui.Point{X: 480, Y: 200})
 	if !f.snap.Paused {
 		t.Fatal("first click of double click should pause immediately")
 	}
-	tt.ClickAt(480, 200)
+	tt.ClickCount(ui.Point{X: 480, Y: 200}, 2)
 	if f.snap.Paused || fsCount != 1 {
 		t.Fatalf("fast double click on playing video: paused=%v fs=%d, want false/1", f.snap.Paused, fsCount)
 	}
 
 	// Slower double click (300ms apart, still within OS double-click interval) on playing video.
 	tt.Advance(time.Second)
-	tt.ClickAt(480, 200)
+	tt.ClickAt(ui.Point{X: 480, Y: 200})
 	if !f.snap.Paused {
 		t.Fatal("first click of 300ms double click should pause immediately")
 	}
 	tt.Advance(300 * time.Millisecond)
-	tt.ClickAt(480, 200)
+	tt.ClickCount(ui.Point{X: 480, Y: 200}, 2)
 	if f.snap.Paused || fsCount != 2 {
 		t.Fatalf("300ms double click on playing video: paused=%v fs=%d, want false/2", f.snap.Paused, fsCount)
 	}
 
 	// Double click on paused video: resumes on click 1, undoes back to paused on click 2 + toggles full screen.
 	tt.Advance(time.Second)
-	tt.ClickAt(480, 200) // now paused
+	tt.ClickAt(ui.Point{X: 480, Y: 200}) // now paused
 	tt.Advance(time.Second)
-	tt.ClickAt(480, 200)
+	tt.ClickAt(ui.Point{X: 480, Y: 200})
 	if f.snap.Paused {
 		t.Fatal("first click on paused video should play immediately")
 	}
 	tt.Advance(150 * time.Millisecond)
-	tt.ClickAt(480, 200)
+	tt.ClickCount(ui.Point{X: 480, Y: 200}, 2)
 	if !f.snap.Paused || fsCount != 3 {
 		t.Fatalf("double click on paused video: paused=%v fs=%d, want true/3", f.snap.Paused, fsCount)
 	}
 
 	// Double click at EOF: toggles full screen and leaves the movie ended at 90s.
 	f.snap.EOF, f.snap.State, f.snap.Position = true, player.StateEnded, 90*time.Second
+	a.feed.changed()
 	tt.Frame()
 	tt.Advance(time.Second)
-	tt.ClickAt(480, 200)
+	tt.ClickAt(ui.Point{X: 480, Y: 200})
 	tt.Advance(150 * time.Millisecond)
-	tt.ClickAt(480, 200)
+	tt.ClickCount(ui.Point{X: 480, Y: 200}, 2)
 	if !f.snap.EOF || f.snap.Position != 90*time.Second || fsCount != 4 {
 		t.Fatalf("double click at EOF: eof=%v pos=%v fs=%d, want true/90s/4", f.snap.EOF, f.snap.Position, fsCount)
 	}
@@ -619,36 +632,36 @@ func TestPictureClickPausesImmediatelyAndDoubleClickUndoes(t *testing.T) {
 	a.open("/movies/movie2.mkv", nil)
 	tt.Frame()
 	tt.Advance(time.Second)
-	tt.ClickAt(200, 200)
+	tt.ClickAt(ui.Point{X: 200, Y: 200})
 	tt.Advance(50 * time.Millisecond)
-	tt.ClickAt(700, 200)
+	tt.ClickAt(ui.Point{X: 700, Y: 200})
 	if f.snap.Paused || fsCount != 4 {
 		t.Fatalf("distant quick clicks: paused=%v fs=%d, want false/4", f.snap.Paused, fsCount)
 	}
 
 	// Canceled second press must not undo click 1, toggle full screen, or poison the next click.
 	tt.Advance(time.Second)
-	tt.ClickAt(480, 200) // paused
+	tt.ClickAt(ui.Point{X: 480, Y: 200}) // paused
 	tt.Advance(100 * time.Millisecond)
-	tt.Press(480, 200)
+	tt.PressButton(ui.Point{X: 480, Y: 200}, 0, 2)
 	tt.CancelPress()
 	if !f.snap.Paused || fsCount != 4 {
 		t.Fatalf("canceled second press: paused=%v fs=%d, want true/4", f.snap.Paused, fsCount)
 	}
 	tt.Advance(100 * time.Millisecond)
-	tt.ClickAt(480, 200) // genuine click -> plays
+	tt.ClickCount(ui.Point{X: 480, Y: 200}, 2) // genuine click -> plays
 	if f.snap.Paused || fsCount != 4 {
 		t.Fatalf("click after canceled press: paused=%v fs=%d, want false/4", f.snap.Paused, fsCount)
 	}
 
 	// Opening a new movie after click 1 clears undo state so click 2 doesn't corrupt the new movie.
 	tt.Advance(time.Second)
-	tt.ClickAt(480, 200) // pauses movie2
+	tt.ClickAt(ui.Point{X: 480, Y: 200}) // pauses movie2
 	tt.Advance(80 * time.Millisecond)
 	a.open("/movies/movie3.mkv", nil)
 	tt.Frame()
 	tt.Advance(80 * time.Millisecond)
-	tt.ClickAt(480, 200) // fresh single click on movie3 -> pauses movie3, no fullscreen
+	tt.ClickCount(ui.Point{X: 480, Y: 200}, 2) // fresh single click on movie3 -> pauses movie3, no fullscreen
 	if !f.snap.Paused || fsCount != 4 {
 		t.Fatalf("click on newly opened movie: paused=%v fs=%d, want true/4", f.snap.Paused, fsCount)
 	}
@@ -658,19 +671,19 @@ func TestPictureClickPausesImmediatelyAndDoubleClickUndoes(t *testing.T) {
 	// the stale pre-menu click.
 	a.open("/movies/movie4.mkv", nil)
 	tt.Frame()
-	tt.ClickAt(480, 200) // pauses and sets hitClickDone=true
+	tt.ClickAt(ui.Point{X: 480, Y: 200}) // pauses and sets hitClickDone=true
 	if err := tt.Click("Subtitles"); err != nil {
 		t.Fatal(err)
 	}
-	if !a.subOpen {
+	if !a.subOpen.Get() {
 		t.Fatal("subtitles menu did not open")
 	}
-	tt.ClickAt(480, 200) // dismiss menu only (must clear stale hitClickDone too)
-	if !f.snap.Paused || a.subOpen || fsCount != 4 {
-		t.Fatalf("click to dismiss menu: paused=%v subOpen=%v fs=%d, want true/false/4", f.snap.Paused, a.subOpen, fsCount)
+	tt.ClickAt(ui.Point{X: 480, Y: 200}) // dismiss menu only (must clear stale hitClickDone too)
+	if !f.snap.Paused || a.subOpen.Get() || fsCount != 4 {
+		t.Fatalf("click to dismiss menu: paused=%v subOpen=%v fs=%d, want true/false/4", f.snap.Paused, a.subOpen.Get(), fsCount)
 	}
 	tt.Advance(150 * time.Millisecond)
-	tt.ClickAt(480, 200) // fresh single click -> resumes, must NOT toggle fullscreen
+	tt.ClickCount(ui.Point{X: 480, Y: 200}, 2) // fresh single click -> resumes, must NOT toggle fullscreen
 	if f.snap.Paused || fsCount != 4 {
 		t.Fatalf("click right after menu dismiss: paused=%v fs=%d, want false/4", f.snap.Paused, fsCount)
 	}
@@ -679,26 +692,26 @@ func TestPictureClickPausesImmediatelyAndDoubleClickUndoes(t *testing.T) {
 	a.open("/movies/movie5.mkv", nil)
 	tt.Frame()
 	tt.UsePointer(ui.PointerTouch, 0.5)
-	tt.ClickAt(480, 200)
-	if f.snap.Paused || a.chromeShown {
-		t.Fatalf("touch tap while controls shown: paused=%v chrome=%v, want false/false", f.snap.Paused, a.chromeShown)
+	tt.ClickAt(ui.Point{X: 480, Y: 200})
+	if f.snap.Paused || a.chrome.Peek() {
+		t.Fatalf("touch tap while controls shown: paused=%v chrome=%v, want false/false", f.snap.Paused, a.chrome.Peek())
 	}
 	tt.Advance(time.Second)
-	tt.ClickAt(480, 200)
-	if f.snap.Paused || !a.chromeShown {
-		t.Fatalf("touch tap while controls hidden: paused=%v chrome=%v, want false/true", f.snap.Paused, a.chromeShown)
+	tt.ClickAt(ui.Point{X: 480, Y: 200})
+	if f.snap.Paused || !a.chrome.Peek() {
+		t.Fatalf("touch tap while controls hidden: paused=%v chrome=%v, want false/true", f.snap.Paused, a.chrome.Peek())
 	}
 	tt.UsePointer(ui.PointerMouse, 0.5)
 
 	// Double click while the worker queue is held still preserves playing state after draining.
 	a.open("/movies/movie6.mkv", nil)
 	tt.Frame()
-	q, release, drain := heldQueue()
+	q, release, drain := heldQueue(t)
 	a.cmds = q
 	tt.Advance(time.Second)
-	tt.ClickAt(480, 200)
+	tt.ClickAt(ui.Point{X: 480, Y: 200})
 	tt.Advance(120 * time.Millisecond)
-	tt.ClickAt(480, 200)
+	tt.ClickCount(ui.Point{X: 480, Y: 200}, 2)
 	release()
 	drain()
 	if f.snap.Paused || fsCount != 5 {
@@ -707,12 +720,12 @@ func TestPictureClickPausesImmediatelyAndDoubleClickUndoes(t *testing.T) {
 
 	// If playback reaches EOF while a queued picture double click is waiting on
 	// the worker, neither click may rewind the movie to 0:00.
-	q2, release2, drain2 := heldQueue()
+	q2, release2, drain2 := heldQueue(t)
 	a.cmds = q2
 	tt.Advance(time.Second)
-	tt.ClickAt(480, 200)
+	tt.ClickAt(ui.Point{X: 480, Y: 200})
 	tt.Advance(120 * time.Millisecond)
-	tt.ClickAt(480, 200)
+	tt.ClickCount(ui.Point{X: 480, Y: 200}, 2)
 	// Media reaches EOF before the queued picture clicks run.
 	f.snap.EOF, f.snap.State, f.snap.Position = true, player.StateEnded, 90*time.Second
 	release2()
@@ -725,8 +738,9 @@ func TestPictureClickPausesImmediatelyAndDoubleClickUndoes(t *testing.T) {
 // heldQueue returns a command queue whose worker waits until release is
 // called, as libmpv busy loading a file holds it, and drain, which waits
 // for every command to have run.
-func heldQueue() (q *commandQueue, release, drain func()) {
+func heldQueue(t *testing.T) (q *commandQueue, release, drain func()) {
 	q = newCommandQueue()
+	t.Cleanup(q.stop)
 	gate := make(chan struct{})
 	q.push("", func() { <-gate })
 	release = func() { close(gate) }
@@ -739,7 +753,7 @@ func heldQueue() (q *commandQueue, release, drain func()) {
 }
 
 func TestCommandQueueCoalescesWithoutReordering(t *testing.T) {
-	q, release, drain := heldQueue()
+	q, release, drain := heldQueue(t)
 	var got []string
 	q.push("seek", func() { got = append(got, "seek A") })
 	q.push("", func() { got = append(got, "open B") })
@@ -763,7 +777,7 @@ func TestQuickTogglesWhilePlayerIsBusy(t *testing.T) {
 	a, f, tt := newTestApp(t, 960, 600)
 	a.open("/movies/movie.mkv", nil)
 	tt.Frame()
-	q, release, drain := heldQueue()
+	q, release, drain := heldQueue(t)
 	a.cmds = q
 	tt.Key(0, ui.KeyC)
 	tt.Key(0, ui.KeyC)
@@ -778,11 +792,11 @@ func TestQuickTogglesWhilePlayerIsBusy(t *testing.T) {
 
 func TestDropsWhileAVideoIsOpening(t *testing.T) {
 	a, f, tt := newTestApp(t, 960, 600)
-	q, release, drain := heldQueue()
+	q, release, drain := heldQueue(t)
 	a.cmds = q
-	tt.DropFiles(480, 300, "/movies/a.mkv")
-	tt.DropFiles(480, 300, "/movies/a.srt")
-	tt.DropFiles(480, 300, "/docs/readme.txt")
+	tt.DropFiles(ui.Point{X: 480, Y: 300}, "/movies/a.mkv")
+	tt.DropFiles(ui.Point{X: 480, Y: 300}, "/movies/a.srt")
+	tt.DropFiles(ui.Point{X: 480, Y: 300}, "/docs/readme.txt")
 	tt.Frame()
 	if tt.HasText("Open a video first") || !tt.HasText("Can’t open “readme.txt”") {
 		t.Errorf("drops during an open should count it as playing: %q", tt.Texts())
@@ -796,8 +810,9 @@ func TestDropsWhileAVideoIsOpening(t *testing.T) {
 
 func TestCompactMoreMenuStaysInTheWindow(t *testing.T) {
 	f := newFakePlayer()
-	a := newDemoApp(f, func(c *ui.Context) ui.Element { return ui.Box(c).Background(stageBlack) })
+	a := newDemoApp(f, func() ui.Element { return ui.Box().Style(style.Background(stageBlack)) })
 	tt := ui.NewTesterWith(a.view, 320, 400, ui.TesterOptions{Preferences: ui.Preferences{Pointer: ui.PointerCoarse, TextScale: 1}})
+	t.Cleanup(tt.Close)
 	tt.Frame()
 	a.open("/movies/movie.mkv", nil)
 	tt.Frame()
@@ -828,7 +843,7 @@ func TestCompactMoreMenuStaysInTheWindow(t *testing.T) {
 
 func TestOpenCompletionsSpeakForThemselves(t *testing.T) {
 	a, _, tt := newTestApp(t, 960, 600)
-	q, release, drain := heldQueue()
+	q, release, drain := heldQueue(t)
 	a.cmds = q
 	a.open("/movies/b.mkv", nil)
 	a.open("https://x.test/a.mkv?token=SECRET", nil)
@@ -847,7 +862,7 @@ func TestSubtitleTogglesWhileBusyAreKept(t *testing.T) {
 	a, f, tt := newTestApp(t, 960, 600)
 	a.open("/movies/movie.mkv", nil)
 	tt.Frame()
-	q, release, drain := heldQueue()
+	q, release, drain := heldQueue(t)
 	a.cmds = q
 	tt.Key(0, ui.KeyC)
 	tt.Advance(900 * time.Millisecond) // longer than the hold, still queued
@@ -864,18 +879,18 @@ func TestDraggingOffTheSeekBarStaysThrottled(t *testing.T) {
 	a, f, tt := newTestApp(t, 960, 600)
 	a.open("/movies/movie.mkv", nil)
 	tt.Frame()
-	info, _ := tt.Access("Playback position")
+	info, _ := tt.AccessNamed("Playback position")
 	b := info.Bounds
 	y := b.Y + b.H/2
-	tt.Press(b.X+10, y)
+	tt.Press(ui.Point{X: b.X + 10, Y: y}, 0)
+	// MoveTo advances the tester by one 16 ms frame per sample.
 	for i := 1; i <= 10; i++ {
-		tt.Move(b.X+10+float32(i)*30, y-40) // well above the bar
-		tt.Advance(16 * time.Millisecond)
+		tt.MoveTo(ui.Point{X: b.X + 10 + float32(i)*30, Y: y - 40}) // well above the bar
 	}
 	if !a.scrubbing {
 		t.Error("leaving the bar while dragging ended the scrub")
 	}
-	tt.Release(b.X+310, y-40)
+	tt.Release(ui.Point{X: b.X + 310, Y: y - 40})
 	tt.Frame()
 	if len(f.seeks) > 6 {
 		t.Errorf("%d seeks for a 10-move drag off the bar; want throttled", len(f.seeks))
@@ -924,10 +939,10 @@ func TestMenuClosedByResizeDoesNotStickShortcuts(t *testing.T) {
 	if err := tt.Click("Playback Speed"); err != nil {
 		t.Fatal(err)
 	}
-	if !a.speedOpen {
+	if !a.speedOpen.Get() {
 		t.Fatal("speed menu did not open")
 	}
-	tt.SetSize(320, 600)
+	tt.Resize(320, 600)
 	tt.Frame()
 	tt.Frame()
 	if a.anyMenuOpen() {
@@ -943,12 +958,12 @@ func TestUnrelatedDropKeepsPlayback(t *testing.T) {
 	a, f, tt := newTestApp(t, 960, 600)
 	a.open("/movies/movie.mkv", nil)
 	tt.Frame()
-	tt.DropFiles(480, 300, "/docs/readme.txt")
+	tt.DropFiles(ui.Point{X: 480, Y: 300}, "/docs/readme.txt")
 	tt.Frame()
 	if len(f.opened) != 1 || !tt.HasText("Can’t open “readme.txt”") {
 		t.Errorf("a text file replaced the movie or went unexplained: opened %v", f.opened)
 	}
-	tt.DropFiles(480, 300, "/docs/readme.txt", "/movies/next.mkv")
+	tt.DropFiles(ui.Point{X: 480, Y: 300}, "/docs/readme.txt", "/movies/next.mkv")
 	if f.opened[len(f.opened)-1] != "/movies/next.mkv" {
 		t.Errorf("mixed drop opened %q, want the video", f.opened[len(f.opened)-1])
 	}
@@ -991,26 +1006,26 @@ func TestScrubUsesSeekFastAndShowsChapterTip(t *testing.T) {
 	f.snap.CachedRanges = []player.CacheRange{{Start: 0, End: 60 * time.Second}}
 	tt.Frame()
 
-	bar, ok := tt.Access("Playback position")
+	bar, ok := tt.AccessNamed("Playback position")
 	if !ok {
 		t.Fatal("seek bar missing")
 	}
 	b := bar.Bounds
 	y := b.Y + b.H/2
 	// Hover around 50% (45s -> Main Story).
-	tt.Move(b.X+6+(b.W-12)*0.5, y)
+	tt.MoveTo(ui.Point{X: b.X + 6 + (b.W-12)*0.5, Y: y})
 	tt.Frame()
 	if !tt.HasText("0:45 · Main Story") {
 		t.Fatalf("chapter tooltip missing on hover: %q", tt.Texts())
 	}
 
 	// Dragging calls SeekFast while pressed and exact Seek on release.
-	tt.Press(b.X+6, y)
+	tt.Press(ui.Point{X: b.X + 6, Y: y}, 0)
 	for i := 1; i <= 6; i++ {
-		tt.Move(b.X+6+float32(i)*(b.W-12)*0.1, y)
+		tt.MoveTo(ui.Point{X: b.X + 6 + float32(i)*(b.W-12)*0.1, Y: y})
 		tt.Advance(30 * time.Millisecond)
 	}
-	tt.Release(b.X+6+(b.W-12)*0.6, y)
+	tt.Release(ui.Point{X: b.X + 6 + (b.W-12)*0.6, Y: y})
 	tt.Frame()
 	if len(f.fastSeeks) == 0 {
 		t.Fatal("expected SeekFast calls while dragging")
@@ -1027,30 +1042,143 @@ func TestMotionFrames(t *testing.T) {
 	if os.Getenv("PLAYER_SNAPSHOT_DIR") == "" {
 		t.Skip("set PLAYER_SNAPSHOT_DIR to write motion frames")
 	}
+	// Advance includes a final 16 ms frame. Keep samples at the stated intervals.
+	const frame = 16 * time.Millisecond
 	a, _, tt := newTestApp(t, 640, 400)
 	tt.Advance(time.Second)
 	a.open("/movies/movie.mkv", nil)
 	tt.Frame()
 	for i := 0; i <= 6; i++ {
 		snapshot(t, tt, fmt.Sprintf("open-%03dms", i*50))
-		tt.Advance(50 * time.Millisecond)
+		tt.Advance(50*time.Millisecond - frame)
 	}
-	tt.Move(320, 100)
-	tt.Advance(hideChromeAfter)
+	tt.MoveTo(ui.Point{X: 320, Y: 100})
+	tt.Advance(hideChromeAfter - 2*frame)
 	for i := 0; i <= 8; i++ {
 		snapshot(t, tt, fmt.Sprintf("hide-%03dms", i*50))
-		tt.Advance(50 * time.Millisecond)
+		tt.Advance(50*time.Millisecond - frame)
 	}
-	tt.Move(330, 100)
+	tt.MoveTo(ui.Point{X: 330, Y: 100})
 	for i := 0; i <= 5; i++ {
 		snapshot(t, tt, fmt.Sprintf("show-%03dms", i*40))
-		tt.Advance(40 * time.Millisecond)
+		tt.Advance(40*time.Millisecond - frame)
 	}
 	if err := tt.Click("Subtitles"); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i <= 5; i++ {
 		snapshot(t, tt, fmt.Sprintf("menu-%03dms", i*40))
-		tt.Advance(40 * time.Millisecond)
+		tt.Advance(40*time.Millisecond - frame)
+	}
+}
+
+func TestPlaybackSubscription(t *testing.T) {
+	f := newFakePlayer()
+	mounts := 0
+	a := newDemoApp(f, func() ui.Element { mounts++; return ui.Box() })
+	a.feed.changed() // libmpv may notify before the window exists
+	tt := ui.NewTester(a.view, 960, 600)
+	a.open("/movies/movie.mkv", nil)
+	tt.Frame()
+	tt.Advance(time.Second)
+	if err := tt.Click("Subtitles"); err != nil {
+		t.Fatal(err)
+	}
+	play := a.play
+	remakes := len(tt.Remakes())
+	f.snap.Position = 45 * time.Second
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			a.feed.changed()
+		}
+	}()
+	<-done
+	if a.position.Peek() != 10 {
+		t.Fatal("worker wrote directly into UI state")
+	}
+	tt.Frame()
+	for _, r := range tt.Remakes()[remakes:] {
+		if r.Remade() {
+			t.Errorf("progress remounted %d nodes at %s", r.Made, r.At)
+		}
+	}
+	if len(tt.Untracked())+len(tt.OwnedWrites())+len(tt.StaticEffects()) > 0 {
+		t.Errorf("untracked=%v owned=%v static=%v", tt.Untracked(), tt.OwnedWrites(), tt.StaticEffects())
+	}
+	if !tt.HasText("0:45") || mounts != 1 || a.play != play || !a.subOpen.Peek() {
+		t.Fatalf("progress should update the clock in place: mounts=%d, menu=%v, text=%q", mounts, a.subOpen.Peek(), tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.MoveTo(ui.Point{X: 300, Y: 200})
+	if a.cancelTimer == nil {
+		t.Fatal("missing idle timer")
+	}
+	a.feed.changed()
+	tt.Close()
+	a.feed.changed()
+	if a.feed.active.Load() != nil || a.cancelTimer != nil || a.ctx != nil {
+		t.Fatal("window retained subscription or timer after closing")
+	}
+}
+
+func TestVolumeDragAndResize(t *testing.T) {
+	a, f, tt := newTestApp(t, 960, 600)
+	a.open("/movies/movie.mkv", nil)
+	f.snap.Muted = true
+	tt.Frame()
+	tt.Advance(time.Second)
+	info, ok := tt.AccessNamed("Volume")
+	if !ok {
+		t.Fatal("volume slider missing")
+	}
+	b := info.Bounds
+	mid := ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2}
+	tt.Press(mid, 0)
+	if !a.volDragging || f.snap.Muted || f.snap.Volume != 50 {
+		t.Fatalf("volume press: dragging=%v muted=%v volume=%g", a.volDragging, f.snap.Muted, f.snap.Volume)
+	}
+	end := ui.Point{X: b.X + b.W + 30, Y: b.Y - 50}
+	tt.MoveTo(end)
+	tt.Release(end)
+	if a.volDragging || f.snap.Volume != 100 {
+		t.Fatalf("volume release: dragging=%v volume=%g", a.volDragging, f.snap.Volume)
+	}
+	tt.Press(mid, 0)
+	tt.Resize(320, 600)
+	tt.Frame()
+	if visible(tt, "Volume") || a.volDragging {
+		t.Fatal("removed volume control retained its drag")
+	}
+	tt.MoveTo(ui.Point{X: 150, Y: 100})
+	tt.Advance(hideChromeAfter + time.Second)
+	if a.chrome.Peek() {
+		t.Fatal("removed volume control pinned controls")
+	}
+	if len(tt.OwnedWrites()) > 0 {
+		t.Errorf("writes during resize: %v", tt.OwnedWrites())
+	}
+}
+
+func TestDragOverStage(t *testing.T) {
+	a, _, tt := newTestApp(t, 960, 600)
+	at := ui.Point{X: 480, Y: 300}
+	tt.DragFiles(at)
+	if !tt.HasText("Drop to Play") {
+		t.Fatalf("drag feedback missing: %q", tt.Texts())
+	}
+	tt.DragFilesOut()
+	a.open("/movies/movie.mkv", nil)
+	tt.Frame()
+	tt.Advance(hideChromeAfter + time.Second)
+	tt.DragFiles(at)
+	if !tt.HasText("Drop to Open") || !a.chrome.Peek() {
+		t.Fatal("drag did not reveal drop target and controls")
+	}
+	tt.DragFilesOut()
+	tt.Advance(time.Second)
+	if tt.HasText("Drop to Open") {
+		t.Fatal("drop target stayed after leaving")
 	}
 }

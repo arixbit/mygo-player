@@ -16,16 +16,17 @@ iOS 的帧共享实现、资源复用、实测数据和兼容性回退见 [iOS �
 
 Go 和 MyGo 版本见 [go.mod](go.mod)。LGPL 2.1+ 预构建 libmpv 支持 macOS、Windows、Linux（amd64/arm64）、iOS（arm64 / 模拟器，默认使用 VideoToolbox 硬解回拷，OpenGL ES 和 Metal 通过 IOSurface 零拷贝共享画面）以及 Android（arm64-v8a / x86_64，MediaCodec + OpenGL ES SurfaceView 零拷贝）。`mygo dev` 和 `mygo build` 在桌面端通过 [internal/desktopmpv/mygo-plugin.json](internal/desktopmpv/mygo-plugin.json) 发现动态库，在移动端通过 `internal/mobilempv` 原生模块自动打包。导入插件的应用也可构建为 `js/wasm`，该平台的 `player.New` 返回 `errors.ErrUnsupported`。
 
+本分支适配 MyGo 1.0.0-beta.13。请在本分支的仓库根目录运行示例。使用 MyGo 0.11.1 的项目可继续使用 [mygo-player v0.8.0](https://github.com/arixbit/mygo-player/tree/v0.8.0)。
+
 ```bash
-go get github.com/arixbit/mygo-player
-CGO_ENABLED=0 go run github.com/arixbit/mygo-player/examples/player /path/to/video.mkv
+CGO_ENABLED=0 go run ./examples/player /path/to/video.mkv
 ```
 
 把视频拖入示例播放器窗口，或按 Cmd+O（macOS）/ Ctrl+O（Windows 和 Linux）选择视频。把字幕文件拖到正在播放的视频上即可加载。其他快捷键见控件提示。
 
 ## 在应用中嵌入
 
-见英文指南的[完整启动示例](README.md#embed-a-player)。在 `mygo.App.WhenReady` 中创建播放器，调用 `Open`，在窗口内容中放入 `player.View(c, p).Fill()`，并在关闭窗口时调用 `Close`。
+见英文指南的[完整启动示例](README.md#embed-a-player)。在 `mygo.App.WhenReady` 中创建播放器，调用 `Open`，在窗口内容中放入 `player.View(p).Style(s.Size(s.Fill))`，并在关闭窗口时调用 `Close`。
 
 `player.View` 参与 MyGo 场景图合成，可用 MyGo 布局将控制栏、弹幕和其他界面元素叠在画面上。[API 参考](https://pkg.go.dev/github.com/arixbit/mygo-player)涵盖选轨、音画与字幕微调、章节、硬解、缓冲寻帧、截图和播放统计。
 

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ffi"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/arixbit/mygo-player/internal/desktopmpv"
@@ -232,13 +233,14 @@ func TestIntegrationMKVPlaybackAndM2(t *testing.T) {
 
 	// Verify upright Y-orientation, RGB channels, and MyGo overlay compositing
 	// above View() (confirming no native child window occlusion).
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Box(c).Fill().Children(func() {
-			View(c, p).Fill()
+	tt := ui.NewTester(func() {
+		ui.Box().Style(style.Size(style.Fill)).Children(func() {
+			View(p).Style(style.Size(style.Fill))
 			// Centered green overlay box must composite on top of the video.
-			ui.Box(c).Absolute().Left(150).Top(110).Width(20).Height(20).Background(ui.RGB(0, 255, 0))
+			ui.Box().Style(style.Position(style.Absolute), style.Left(150), style.Top(110), style.Width(20), style.Height(20), style.Background(style.RGB(0, 255, 0)))
 		})
 	}, 320, 240)
+	defer tt.Close()
 	// Poll briefly so async GPU flushes (e.g. paravirtualized macOS CI VMs) and
 	// initial hardware-decoder fallback settle before asserting exact pixels.
 	waitFor(t, 5*time.Second, "rendered RED/BLUE/overlay pixels via View()", func() bool {
@@ -479,8 +481,8 @@ func TestIntegrationLifecycleOpenClose(t *testing.T) {
 			w, h := p.FrameSize()
 			return p.FramesRendered() > 0 && w > 0 && h > 0
 		})
-		tt := ui.NewTester(func(c *ui.Context) {
-			View(c, p).Fill()
+		tt := ui.NewTester(func() {
+			View(p).Style(style.Size(style.Fill))
 		}, 160, 120)
 		var lastTop [4]uint8
 		deadline := time.Now().Add(5 * time.Second)
@@ -503,6 +505,13 @@ func TestIntegrationLifecycleOpenClose(t *testing.T) {
 
 		if err := p.Close(); err != nil {
 			t.Fatalf("cycle %d: Close: %v", i, err)
+		}
+		p.mu.RLock()
+		bound := p.invalidate != nil
+		p.mu.RUnlock()
+		tt.Close()
+		if bound {
+			t.Fatalf("cycle %d: Close retained the view callback", i)
 		}
 		// Second Close must be a safe no-op.
 		if err := p.Close(); err != nil {

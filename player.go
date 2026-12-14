@@ -99,7 +99,7 @@ const (
 	propColorLevels
 )
 
-// posNotifyInterval throttles OnStateChange/Invalidate notifications caused
+// posNotifyInterval throttles OnStateChange and view repaints caused
 // solely by time-pos or cache updates. Snapshot().Position is still updated on
 // every libmpv time-pos event; state changes and seeks notify immediately, and
 // a throttled trailing update is always flushed so the last position is shown.
@@ -214,6 +214,7 @@ type Player struct {
 	eofNotified    bool // OnEndFile already delivered for the current file's EOF
 	colorMatrixStr string
 	colorLevelsStr string
+	viewID         uint64
 	invalidate     func()
 }
 
@@ -445,7 +446,7 @@ func (p *Player) observeProperties() error {
 
 // Texture returns the zero-copy GPU native.Texture on macOS, or nil on
 // platforms that present frames through ui.Bitmap (such as Windows). Prefer
-// View(c, p) or ImageSource() for cross-platform UI rendering.
+// View(p) or ImageSource() for cross-platform UI rendering.
 func (p *Player) Texture() *native.Texture {
 	if p == nil {
 		return nil
@@ -456,7 +457,7 @@ func (p *Player) Texture() *native.Texture {
 // ImageSource returns the ui.ImageSource for the current video frame
 // (*native.Texture on macOS/iOS, *ui.Bitmap on Windows/Linux, or nil on
 // platforms that render directly via a native platform view such as Android).
-// Call it on the UI thread (typically via View(c, p)).
+// Call it on the UI thread (typically via View(p)).
 func (p *Player) ImageSource() ui.ImageSource {
 	if p == nil || p.renderer == nil {
 		return nil
@@ -1471,6 +1472,10 @@ func (p *Player) Close() error {
 		return nil
 	}
 
+	p.mu.Lock()
+	p.invalidate = nil
+	p.mu.Unlock()
+
 	p.cmdMu.Lock()
 	p.closed.Store(true)
 	p.cancelSubtitleFontLocked()
@@ -1571,12 +1576,6 @@ func curGoroutineID() uint64 {
 		id = id*10 + uint64(c-'0')
 	}
 	return id
-}
-
-func (p *Player) setInvalidate(fn func()) {
-	p.mu.Lock()
-	p.invalidate = fn
-	p.mu.Unlock()
 }
 
 func (p *Player) notifyFrame() {

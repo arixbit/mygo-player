@@ -1,11 +1,13 @@
 package player
 
 import (
+	"image"
 	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/arixbit/mygo-player/internal/mpv"
@@ -54,8 +56,9 @@ func TestSWRendererDoubleBufferNV12UpdateYUV(t *testing.T) {
 	fillNV12Split(&r.bufs[idx0], 64, 64, 81, 90, 240, 41, 240, 110)
 	r.publishWriteIndex(idx0, 64, 64)
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Image(c, r.ImageSource()).Fill().Fit(ui.FillBox)
+	p := &Player{renderer: r}
+	tt := ui.NewTester(func() {
+		View(p).Style(s.Size(s.Fill))
 	}, 64, 64)
 	tt.Frame()
 
@@ -76,6 +79,7 @@ func TestSWRendererDoubleBufferNV12UpdateYUV(t *testing.T) {
 	}
 	fillNV12Split(&r.bufs[idx1], 64, 64, 41, 240, 110, 81, 90, 240)
 	r.publishWriteIndex(idx1, 64, 64)
+	p.notifyFrame()
 
 	tt.Frame()
 	topC2 := tt.Image().RGBAAt(32, 16)
@@ -106,23 +110,67 @@ func TestSWRendererDoubleBufferRGBA(t *testing.T) {
 		r.publishWriteIndex(idx, w, h)
 	}
 
-	fillSolid(48, 32, 255, 0, 0)
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Image(c, r.ImageSource()).Fill().Fit(ui.FillBox)
+	p := &Player{renderer: r}
+	builds := 0
+	tt := ui.NewTester(func() {
+		builds++
+		View(p).Style(s.Size(s.Fill))
 	}, 64, 48)
+	defer tt.Close()
+	if got := tt.Image().RGBAAt(32, 24); got.R != 0 || got.G != 0 || got.B != 0 || got.A != 255 {
+		t.Fatalf("before first frame expected black, got %+v", got)
+	}
+
+	fillSolid(48, 32, 255, 0, 0)
+	done := make(chan struct{})
+	go func() {
+		p.notifyFrame()
+		close(done)
+	}()
+	<-done
+	if r.bitmap != nil || !tt.FrameRequested() {
+		t.Fatal("worker must schedule the UI to consume the first frame")
+	}
 	tt.Frame()
+	first := r.bitmap
+	if first == nil {
+		t.Fatal("UI did not consume the first frame")
+	}
 	if got := tt.Image().RGBAAt(32, 24); got.R < 220 || got.B > 20 {
 		t.Fatalf("RGBA frame 1 expected RED, got %+v", got)
 	}
 
 	// Resize + color flip in second slot.
 	fillSolid(64, 48, 0, 0, 255)
+	p.notifyFrame()
 	if w, h := r.FrameSize(); w != 64 || h != 48 {
 		t.Fatalf("FrameSize = %dx%d, want 64x48", w, h)
 	}
 	tt.Frame()
 	if got := tt.Image().RGBAAt(32, 24); got.B < 220 || got.R > 20 {
 		t.Fatalf("RGBA frame 2 expected BLUE, got %+v", got)
+	}
+	if r.bitmap != first || builds != 1 || tt.FrameRequested() {
+		t.Fatalf("bitmap reused=%v, builds=%d, pending=%v", r.bitmap == first, builds, tt.FrameRequested())
+	}
+
+	// A previous window can paint the shared bitmap, but only the newest
+	// window may consume the pending frame and update that bitmap.
+	current := ui.NewTester(func() { View(p).Style(s.Size(s.Fill)) }, 64, 48)
+	defer current.Close()
+	fillSolid(64, 48, 255, 0, 0)
+	p.notifyFrame()
+	if tt.FrameRequested() || !current.FrameRequested() {
+		t.Fatal("frame notification must only wake the latest view")
+	}
+	tt.Resize(32, 24)
+	if got := tt.Image().RGBAAt(16, 12); got.B < 220 || r.readyIdx < 0 {
+		t.Fatalf("old view should still show blue and leave red pending: pixel=%v ready=%d", got, r.readyIdx)
+	}
+	current.Frame()
+	tt.Resize(64, 48)
+	if got := tt.Image().RGBAAt(32, 24); got.R < 220 || r.readyIdx != -1 {
+		t.Fatalf("old view did not share the newly displayed red frame: pixel=%v ready=%d", got, r.readyIdx)
 	}
 }
 
@@ -221,6 +269,19 @@ func TestSWColorSpaceAndRenderSizeCap(t *testing.T) {
 // ui.Bitmap + singleton update callback) against a real libmpv library on both
 // macOS and Windows.
 func TestIntegrationSWRendererRealLibmpv(t *testing.T) {
+	subtitlePixels := func(rgba *image.RGBA) int {
+		// Scan lower third where SRT subtitle renders over solid BLUE (0,0,255).
+		count := 0
+		for y := 160; y < 240; y++ {
+			for x := 20; x < 300; x++ {
+				c := rgba.RGBAAt(x, y)
+				if c.R >= 180 && c.G >= 180 && c.B >= 180 && c.A == 255 {
+					count++
+				}
+			}
+		}
+		return count
+	}
 	ffmpeg := requireLibMPVAndFFmpeg(t)
 	tmp := t.TempDir()
 	mkvPath, _ := generateTestMKV(t, ffmpeg, tmp)
@@ -290,9 +351,11 @@ func TestIntegrationSWRendererRealLibmpv(t *testing.T) {
 			<-evDone
 		}
 
+		p := &Player{}
 		var frameNotifies atomic.Uint64
 		r, err := newSWRenderer(client, func() {
 			frameNotifies.Add(1)
+			p.notifyFrame()
 		})
 		if err != nil {
 			stopEvents()
@@ -300,6 +363,7 @@ func TestIntegrationSWRendererRealLibmpv(t *testing.T) {
 			t.Fatalf("cycle %d: newSWRenderer: %v", cycle, err)
 		}
 
+		p.renderer = r
 		r.SetViewportSize(320, 240)
 		if err := client.Command("loadfile", mkvPath, "replace"); err != nil {
 			r.Close()
@@ -332,21 +396,13 @@ func TestIntegrationSWRendererRealLibmpv(t *testing.T) {
 			rawTop := rgba.RGBAAt(160, 50)
 			rawBot := rgba.RGBAAt(160, 140)
 			t.Logf("cycle %d: raw SW RGBA top=%+v bot=%+v", cycle, rawTop, rawBot)
-			// Scan lower third where SRT subtitle renders over solid BLUE (0,0,255).
-			for y := 160; y < 240; y++ {
-				for x := 20; x < 300; x++ {
-					c := rgba.RGBAAt(x, y)
-					if c.R >= 180 && c.G >= 180 && c.B >= 180 && c.A == 255 {
-						subPixels++
-					}
-				}
-			}
+			subPixels = subtitlePixels(rgba)
 		}
 		r.frameMu.Unlock()
 		t.Logf("cycle %d: detected %d bright subtitle pixels in lower third", cycle, subPixels)
 
-		tt := ui.NewTester(func(c *ui.Context) {
-			ui.Image(c, r.ImageSource()).Fill().Fit(ui.Contain).Background(ui.RGB(0, 0, 0))
+		tt := ui.NewTester(func() {
+			View(p).Style(s.Size(s.Fill))
 		}, 320, 240)
 		tt.Frame()
 		img := tt.Image()
@@ -370,11 +426,11 @@ func TestIntegrationSWRendererRealLibmpv(t *testing.T) {
 			client.TerminateDestroy()
 			t.Fatalf("cycle %d: libmpv reported 'Failed rendering OSD' (subtitles failed to blend)", cycle)
 		}
-		if subPixels == 0 {
+		if shown := subtitlePixels(img); subPixels == 0 || shown == 0 {
 			r.Close()
 			stopEvents()
 			client.TerminateDestroy()
-			t.Fatalf("cycle %d: expected embedded subtitle pixels blended in lower third, got 0", cycle)
+			t.Fatalf("cycle %d: missing embedded subtitle pixels in lower third: raw=%d view=%d", cycle, subPixels, shown)
 		}
 
 		// Pause and verify viewport resize re-renders cleanly into the new size.
@@ -384,10 +440,15 @@ func TestIntegrationSWRendererRealLibmpv(t *testing.T) {
 			client.TerminateDestroy()
 			t.Fatalf("cycle %d: pause: %v", cycle, err)
 		}
-		r.SetViewportSize(640, 480)
+		tt.Resize(640, 480)
 		waitFor(t, 4*time.Second, "SW renderer resize 640x480", func() bool {
 			w, h := r.FrameSize()
-			return w == 640 && h == 480
+			if w != 640 || h != 480 {
+				return false
+			}
+			tt.Frame()
+			w, h = r.bitmap.Size()
+			return w == 640 && h == 480 && tt.Image().RGBAAt(320, 100).R >= 180
 		})
 
 		// Regression guard for mpv 7a94ec57: non-square video rotated 90/270
@@ -407,6 +468,7 @@ func TestIntegrationSWRendererRealLibmpv(t *testing.T) {
 			})
 		}
 
+		tt.Close()
 		r.Close()
 		stopEvents()
 		client.TerminateDestroy()

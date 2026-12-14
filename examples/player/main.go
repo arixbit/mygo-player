@@ -69,17 +69,19 @@ func main() {
 	// listener must be in place before Run to receive the file that
 	// launched the app, which arrives before the window exists.
 	launch := &launchFiles{}
-	mygo.App.OnOpenFile(launch.open)
+	offOpen := mygo.App.OnOpenFile(launch.open)
 
 	mygo.App.WhenReady(func() {
+		app := newDemoApp(nil, nil)
 		p, err := player.New(player.Options{
 			// Headers, User-Agent and Referer given on the command line
 			// apply to every stream opened in this window.
-			HWDec:       player.HWDecMode(*hwdec),
-			HTTPHeaders: headers,
-			UserAgent:   *ua,
-			Referrer:    *ref,
-			LogLevel:    *logLevel,
+			HWDec:         player.HWDecMode(*hwdec),
+			HTTPHeaders:   headers,
+			UserAgent:     *ua,
+			Referrer:      *ref,
+			LogLevel:      *logLevel,
+			OnStateChange: app.feed.changed,
 			OnLog: func(level, prefix, text string) {
 				log.Printf("[mpv:%s:%s] %s", level, prefix, text)
 			},
@@ -88,7 +90,8 @@ func main() {
 			log.Fatalf("failed to create player: %v", err)
 		}
 
-		app := newDemoApp(p, func(c *ui.Context) ui.Element { return player.View(c, p) })
+		app.p = p
+		app.canvas = func() ui.Element { return player.View(p) }
 		app.cmds = newCommandQueue()
 		app.win = mygo.NewWindow(mygo.WindowOptions{
 			Title:     appTitle,
@@ -99,7 +102,14 @@ func main() {
 			StateKey:  "player",
 			Content:   ui.View(app.view),
 		})
+		offEnter := app.win.OnEnterFullScreen(app.feed.changed)
+		offLeave := app.win.OnLeaveFullScreen(app.feed.changed)
 		app.win.OnClosed(func() {
+			app.closed = true
+			offOpen()
+			offEnter()
+			offLeave()
+			app.feed.active.Store(nil)
 			app.cmds.stop() // drop what waits
 			// Close waits for a command libmpv may still be running (a slow
 			// subtitle download): let it, off the UI thread.
