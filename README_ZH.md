@@ -43,6 +43,20 @@ iOS 上，如果正在显示的字幕缺少汉字，且播放器没有找到可�
 
 示例播放器已接入下载提示。自定义宿主可在 `Snapshot.SubtitleFontStatus` 为 `SubtitleFontNeedsDownload` 时显示下载按钮，为 `SubtitleFontFailed` 时显示重试按钮，点击后调用 `p.DownloadSubtitleFont()`。网络在线且未标记为计费或低数据模式时自动下载，计费网络或低数据模式下等待用户点击。
 
+### 网络加速与下载速度
+
+对单连接限速的大文件或 HLS 点播，可以在本次播放启用网络加速。
+
+```go
+err := p.Open("https://media.example.com/movie.mp4", player.OpenOptions{
+	NetworkAcceleration: true,
+})
+```
+
+默认关闭，每次 `Open` 单独选择。开启后，桌面端、iOS 和 Android 通过插件的 Go 回环服务读取 HTTP(S) 媒体。支持 Range 的大文件先顺序传输首个 1 MiB，再用最多 6 路并发读取后续分块。普通 HLS 点播最多预取后续 2 片，每片最多保留 8 MiB。直播和按字节范围切片的列表不预取。预取可能增加流量，计费网络、直播和已有下载代理的来源建议保持关闭。
+
+播放时读取 `p.Snapshot().DownloadSpeed` 获取最近约一秒从上游读取的响应体字节数（B/s），含预取，缓存命中不重复计数。空闲、停止或未开启时返回 0。该值与 libmpv 的缓存读取速度 `PlaybackStats.CacheSpeed` 含义不同。
+
 在 Android 上，播放器通过本地回环服务获取 HTTP 和 HTTPS 媒体、HLS 播放列表和分片，以及外部字幕。Go 使用 Android 系统根证书验证上游 HTTPS，优先读取 Conscrypt 的 APEX 证书目录。这条网络路径直接使用套接字，应用 Network Security Configuration 中的自定义信任根、证书固定和明文访问策略不会自动生效。
 
 ## 使用自己的 libmpv

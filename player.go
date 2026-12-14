@@ -167,6 +167,7 @@ type Player struct {
 	activeUA        string            // guarded by cmdMu
 	activeReferrer  string            // guarded by cmdMu
 	httpsBridge     *httpsBridge      // guarded by cmdMu
+	download        atomic.Pointer[downloadMeter]
 
 	subtitleFonts *subtitleFontSupport
 
@@ -553,6 +554,9 @@ func (p *Player) initSnap() Snapshot {
 // tracks, chapters, and buffered cache ranges.
 func (p *Player) Snapshot() Snapshot {
 	s := p.loadSnap()
+	if meter := p.download.Load(); meter != nil {
+		s.DownloadSpeed = meter.speed(time.Now())
+	}
 	if len(s.Tracks) > 0 {
 		s.Tracks = slices.Clone(s.Tracks)
 	}
@@ -595,7 +599,8 @@ func (p *Player) Open(target string, opts ...OpenOptions) error {
 
 func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err error) {
 	p.restoreSuspendedHWDecLocked()
-	if useHTTPSBridge {
+	accelerate := opt.NetworkAcceleration && isHTTPURL(target)
+	if useHTTPSBridge || accelerate {
 		if _, err := parseBridgeTarget(target); err != nil {
 			return false, err
 		}
@@ -628,7 +633,12 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 	if p.httpsBridge != nil {
 		p.httpsBridge.ResetSession()
 	}
-	loadTarget, err := p.proxyTargetLocked(target, headers, ua, ref)
+	p.download.Store(nil)
+	var network *mediaNetwork
+	if accelerate {
+		network = newMediaNetwork()
+	}
+	loadTarget, err := p.proxyTargetLocked(target, headers, ua, ref, network)
 	if err != nil {
 		return false, err
 	}
@@ -655,7 +665,7 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 		if useHTTPSBridge {
 			subs = make([]string, len(opt.Subtitles))
 			for i, s := range opt.Subtitles {
-				proxied, perr := p.proxyTargetLocked(s, headers, ua, ref)
+				proxied, perr := p.proxyTargetLocked(s, headers, ua, ref, nil)
 				if perr != nil {
 					return false, perr
 				}
@@ -684,8 +694,12 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 	p.mu.Unlock()
 	p.posForce.Store(true)
 	p.lastTarget = loadTarget
+	if network != nil {
+		p.download.Store(&network.meter)
+	}
 
 	if err := p.client.Command("loadfile", loadTarget, "replace"); err != nil {
+		p.stopAccelerationLocked()
 		p.mu.Lock()
 		p.snap.State = StateError
 		p.snap.Err = err
@@ -806,6 +820,7 @@ func (p *Player) Stop() error {
 		if err := p.client.Command("stop"); err != nil {
 			return err
 		}
+		p.stopAccelerationLocked()
 		p.mu.Lock()
 		p.fileLoaded = false
 		p.resetMediaLocked()
@@ -1057,7 +1072,7 @@ func (p *Player) AddSubtitleFile(path string, flags ...SubtitleFlag) error {
 		flag = flags[0]
 	}
 	return p.changeTracks(func() error {
-		subTarget, err := p.proxyTargetLocked(path, p.activeHeaders, p.activeUA, p.activeReferrer)
+		subTarget, err := p.proxyTargetLocked(path, p.activeHeaders, p.activeUA, p.activeReferrer, nil)
 		if err != nil {
 			return err
 		}
@@ -1490,6 +1505,7 @@ func (p *Player) destroy() {
 	p.destroyOnce.Do(func() {
 		p.cmdMu.Lock()
 		p.client.TerminateDestroy()
+		p.download.Store(nil)
 		if p.httpsBridge != nil {
 			p.httpsBridge.Close()
 			p.httpsBridge = nil
@@ -1498,10 +1514,16 @@ func (p *Player) destroy() {
 	})
 }
 
-// Android HTTP inputs can redirect to HTTPS or refer to HTTPS HLS resources.
-// Route both schemes through the Go bridge. Caller holds p.cmdMu.
-func (p *Player) proxyTargetLocked(target string, headers map[string]string, ua, ref string) (string, error) {
-	if !useHTTPSBridge || !isHTTPURL(target) {
+func (p *Player) stopAccelerationLocked() {
+	if p.download.Swap(nil) != nil {
+		p.httpsBridge.ResetSession()
+	}
+}
+
+// Android requires the bridge for HTTP(S). Other platforms opt in per media.
+// Caller holds p.cmdMu.
+func (p *Player) proxyTargetLocked(target string, headers map[string]string, ua, ref string, network *mediaNetwork) (string, error) {
+	if (!useHTTPSBridge && network == nil) || !isHTTPURL(target) {
 		return target, nil
 	}
 	if p.httpsBridge == nil {
@@ -1515,7 +1537,7 @@ func (p *Player) proxyTargetLocked(target string, headers map[string]string, ua,
 	p.mu.Lock()
 	p.bridgeToken = p.httpsBridge.token
 	p.mu.Unlock()
-	return p.httpsBridge.Register(strings.TrimSpace(target), headers, ua, ref)
+	return p.httpsBridge.register(strings.TrimSpace(target), headers, ua, ref, network)
 }
 
 // libmpv may substitute its input URL for a missing media or subtitle title.
