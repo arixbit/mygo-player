@@ -281,6 +281,10 @@ type OpenOptions struct {
 	Paused bool
 	// Subtitles specifies external subtitle files to attach automatically.
 	Subtitles []string
+	// NetworkAcceleration routes this HTTP(S) media through the Go bridge
+	// for bounded parallel range reads and HLS VOD prefetch. Off by default.
+	// Leave off for live, metered or already proxied sources.
+	NetworkAcceleration bool
 }
 
 // Snapshot is an immutable point-in-time summary of player state suitable for
@@ -312,6 +316,10 @@ type Snapshot struct {
 	CacheDuration       time.Duration
 	CachedRanges        []CacheRange
 	Err                 error
+
+	// DownloadSpeed reports upstream body bytes read over the last second
+	// (including prefetch), or zero when idle or acceleration is off.
+	DownloadSpeed int64
 
 	// SubDelay is the subtitle delay (see SetSubtitleDelay).
 	SubDelay time.Duration

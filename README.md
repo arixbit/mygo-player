@@ -81,6 +81,20 @@ err := p.Open("https://media.example.com/episode.mkv", player.OpenOptions{
 })
 ```
 
+### Network acceleration and download speed
+
+For large files limited per connection or on-demand HLS, opt in for one playback session.
+
+```go
+err := p.Open("https://media.example.com/movie.mp4", player.OpenOptions{
+	NetworkAcceleration: true,
+})
+```
+
+Acceleration defaults to off on every `Open`. Enabling it routes HTTP(S) media through the Go loopback bridge on desktop, iOS, and Android. For large files with range support, the bridge streams the first 1 MiB and reads subsequent chunks with up to six concurrent requests. For ordinary HLS VOD it prefetches up to two segments, retaining at most 8 MiB each. Live and byte-range playlists skip segment prefetch. Read-ahead can consume extra data. Leave it off for metered connections, live streams and sources already using a download proxy.
+
+Poll `p.Snapshot().DownloadSpeed` for upstream response body bytes read over roughly the last second (B/s). Prefetch counts once, including when the player later reads those bytes from memory. Idle, stopped and non-accelerated sessions report zero. This measures upstream reads independently of libmpv's `PlaybackStats.CacheSpeed`.
+
 On Android, the player fetches HTTP and HTTPS media, HLS playlists and segments, and external subtitles through a loopback bridge. Go verifies upstream HTTPS against Android system roots, preferring Conscrypt's active APEX certificate directory. This networking path uses sockets directly. App-specific Network Security Configuration rules for custom trust anchors, certificate pins, and cleartext access do not apply to it.
 
 ## Use your own libmpv

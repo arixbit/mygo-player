@@ -57,6 +57,7 @@ type bridgeEntry struct {
 	ua, referrer string
 	session      context.Context
 	multiVariant atomic.Bool
+	network      *mediaNetwork
 }
 
 // Only registered roots and the HLS references sealed for those roots can be
@@ -67,6 +68,7 @@ type httpsBridge struct {
 	transport   *http.Transport
 	client      *http.Client
 	probeClient *http.Client
+	rangeClient *http.Client
 	isLoading   func() bool
 	childCipher cipher.AEAD
 
@@ -193,6 +195,10 @@ func parseBridgeTarget(target string) (*url.URL, error) {
 }
 
 func (b *httpsBridge) Register(target string, headers map[string]string, ua, referrer string) (string, error) {
+	return b.register(target, headers, ua, referrer, nil)
+}
+
+func (b *httpsBridge) register(target string, headers map[string]string, ua, referrer string, network *mediaNetwork) (string, error) {
 	u, err := parseBridgeTarget(target)
 	if err != nil {
 		return "", err
@@ -207,16 +213,29 @@ func (b *httpsBridge) Register(target string, headers map[string]string, ua, ref
 		return "", ErrClosed
 	}
 	for _, existing := range b.entries {
-		if existing.target == target && existing.ua == ua && existing.referrer == referrer && maps.Equal(existing.headers, headers) {
+		if existing.network == network && existing.target == target && existing.ua == ua && existing.referrer == referrer && maps.Equal(existing.headers, headers) {
 			return b.entryURL(existing.id, u.Path), nil
 		}
 	}
 	if len(b.entries) >= maxBridgeEntries {
 		return "", errors.New("player: too many registered media resources in this session")
 	}
+	if network != nil && b.rangeClient == nil {
+		// Use independent TCP connections for servers with per-connection
+		// throttling. Keep HTTP/2 and the existing TLS policy for normal reads.
+		tr := b.transport.Clone()
+		tr.Protocols = new(http.Protocols)
+		tr.Protocols.SetHTTP1(true)
+		// Clone may inherit h2 in the TLS ALPN list from the initialized transport.
+		if tr.TLSClientConfig != nil {
+			tr.TLSClientConfig.NextProtos = []string{"http/1.1"}
+		}
+		tr.MaxConnsPerHost = rangeWorkers
+		b.rangeClient = &http.Client{Transport: tr, CheckRedirect: b.client.CheckRedirect}
+	}
 	b.nextID++
 	id := strconv.FormatUint(b.nextID, 36)
-	b.entries[id] = &bridgeEntry{id: id, target: target, headers: maps.Clone(headers), ua: ua, referrer: referrer, session: b.session}
+	b.entries[id] = &bridgeEntry{id: id, target: target, headers: maps.Clone(headers), ua: ua, referrer: referrer, session: b.session, network: network}
 	return b.entryURL(id, u.Path), nil
 }
 
@@ -241,6 +260,9 @@ func (b *httpsBridge) Close() {
 	_ = b.server.Close()
 	b.transport.CloseIdleConnections()
 	b.probeClient.CloseIdleConnections()
+	if b.rangeClient != nil {
+		b.rangeClient.CloseIdleConnections()
+	}
 }
 
 func (b *httpsBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -265,7 +287,8 @@ func (b *httpsBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	client := b.client
 	target, inherit := entry.target, true
-	if sealed, _, child := strings.Cut(tail, "/"); child {
+	sealed, _, child := strings.Cut(tail, "/")
+	if child {
 		ciphertext, err := base64.RawURLEncoding.DecodeString(sealed)
 		if err != nil {
 			http.NotFound(w, r)
@@ -305,7 +328,11 @@ func (b *httpsBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			upReq.Header.Set(h, v)
 		}
 	}
-	resp, err := client.Do(upReq)
+	if child && entry.network != nil && client != b.probeClient &&
+		b.servePrefetched(w, upReq, entry, segment{target, inherit}) {
+		return
+	}
+	resp, err := entry.network.do(client, upReq)
 	if err != nil {
 		http.Error(w, "upstream request failed", http.StatusBadGateway)
 		return
@@ -316,6 +343,9 @@ func (b *httpsBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if b.servePlaylist(w, upReq, resp, entry, inherit) {
 			return
 		}
+	}
+	if !child && entry.network != nil && b.serveRanges(w, upReq, resp, entry.network) {
+		return
 	}
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
@@ -343,7 +373,7 @@ func (b *httpsBridge) servePlaylist(w http.ResponseWriter, req *http.Request, or
 			full.Header.Del(h)
 		}
 		var err error
-		resp, err = b.client.Do(full)
+		resp, err = entry.network.do(b.client, full)
 		if err != nil {
 			http.Error(w, "read playlist failed", http.StatusBadGateway)
 			return true
@@ -416,7 +446,10 @@ func (b *httpsBridge) servePlaylist(w http.ResponseWriter, req *http.Request, or
 // playlist or generating a second set of encrypted child URLs.
 func (b *httpsBridge) writeM3U8(w io.Writer, raw []byte, baseURL *url.URL, entry *bridgeEntry, inherit bool) int64 {
 	var size int64
-	resolveAndProxy := func(rawRef string) string {
+	// Index only ordinary, complete media playlists during the size pass.
+	index := w == nil && entry.network != nil && isVODPlaylist(raw)
+	var previous segment
+	resolveAndProxy := func(rawRef string, media bool) string {
 		ref := strings.TrimSpace(rawRef)
 		if ref == "" {
 			return rawRef
@@ -434,6 +467,11 @@ func (b *httpsBridge) writeM3U8(w io.Writer, raw []byte, baseURL *url.URL, entry
 		// Bind the child to the registered root and its effective credential
 		// policy. The URL and signed upstream query never appear as plaintext.
 		target := abs.String()
+		if index && media {
+			current := segment{target, inherit && sameOriginHost(baseURL, abs)}
+			entry.network.link(previous, current)
+			previous = current
+		}
 		if w == nil {
 			// The sealed path component contains one policy byte, the URL,
 			// and fixed GCM overhead. Count it separately from the URL wrapper.
@@ -465,10 +503,10 @@ func (b *httpsBridge) writeM3U8(w io.Writer, raw []byte, baseURL *url.URL, entry
 		switch {
 		case strings.HasPrefix(trimmed, "#"):
 			text = hlsURIAttribRe.ReplaceAllStringFunc(text, func(match string) string {
-				return `URI="` + resolveAndProxy(match[len(`URI="`):len(match)-1]) + `"`
+				return `URI="` + resolveAndProxy(match[len(`URI="`):len(match)-1], false) + `"`
 			})
 		case trimmed != "":
-			text = resolveAndProxy(trimmed)
+			text = resolveAndProxy(trimmed, true)
 			if line[len(line)-1] == '\n' {
 				text += "\n"
 			}
