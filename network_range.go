@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	rangeChunk   = 1 << 20
-	rangeWorkers = 6
+	rangeChunk    = 1 << 20
+	rangeDelivery = 32 << 10
+	rangeWorkers  = 6
 )
 
 // Use the actual response as the first chunk. This preserves fast startup,
@@ -56,15 +57,23 @@ func (b *httpsBridge) serveRanges(w http.ResponseWriter, req *http.Request, resp
 	type chunk struct {
 		start int64
 		data  []byte
-		done  chan bool
+		ready chan int
 	}
 	offset := start + rangeChunk
 	startRead := func(slot *chunk) {
 		slot.start = offset
 		slot.data = slot.data[:min(int64(rangeChunk), end-offset+1)]
 		offset += int64(len(slot.data))
+		// One notification per batch plus a failure fits even if the player
+		// stops reading. Closing ready also joins this use of the buffer before
+		// it is refilled, including response cleanup after the final batch.
+		ready := make(chan int, (len(slot.data)+rangeDelivery-1)/rangeDelivery+1)
+		slot.ready = ready
 		workers.Go(func() {
-			slot.done <- b.fetchRange(ctx, req, resp, network, slot.start, slot.data, total)
+			defer close(ready)
+			if !b.fetchRange(ctx, req, resp, network, slot.start, slot.data, total, ready) {
+				ready <- 0
+			}
 		})
 	}
 	var window [rangeWorkers]chunk
@@ -72,32 +81,40 @@ func (b *httpsBridge) serveRanges(w http.ResponseWriter, req *http.Request, resp
 		if offset > end {
 			break
 		}
-		window[i] = chunk{data: make([]byte, min(int64(rangeChunk), end-offset+1)), done: make(chan bool, 1)}
+		window[i].data = make([]byte, min(int64(rangeChunk), end-offset+1))
 		startRead(&window[i])
 	}
 	for i := 0; ; i = (i + 1) % len(window) {
 		slot := &window[i]
-		var ok bool
-		select {
-		case ok = <-slot.done:
-		case <-ctx.Done():
-			return true
-		}
-		if !ok {
-			cancel()
-			if slot.start == start+rangeChunk {
-				// The server refused parallel reads. Keep the original stream.
-				_, _ = io.Copy(w, resp.Body)
-			} else {
-				b.resumeRange(w, req, resp, network, slot.start, end, total)
+		pos := 0
+	readChunk:
+		for {
+			select {
+			case upto, open := <-slot.ready:
+				if !open {
+					break readChunk
+				}
+				if upto == 0 {
+					cancel()
+					workers.Wait()
+					if pos == 0 && slot.start == start+rangeChunk {
+						// No parallel bytes were delivered. Keep the original stream.
+						_, _ = io.Copy(w, resp.Body)
+					} else {
+						b.resumeRange(w, req, resp, network, slot.start+int64(pos), end, total)
+					}
+					return true
+				}
+				if pos == 0 && slot.start == start+rangeChunk {
+					resp.Body.Close()
+				}
+				if _, err := w.Write(slot.data[pos:upto]); err != nil {
+					return true
+				}
+				pos = upto
+			case <-ctx.Done():
+				return true
 			}
-			return true
-		}
-		if slot.start == start+rangeChunk {
-			resp.Body.Close()
-		}
-		if _, err := w.Write(slot.data); err != nil {
-			return true
 		}
 		if slot.start+int64(len(slot.data)) > end {
 			return true
@@ -151,10 +168,11 @@ func validRange(resp, original *http.Response, start, end, total int64) bool {
 	return modified == "" || resp.Header.Get("Last-Modified") == modified
 }
 
-func (b *httpsBridge) fetchRange(parent context.Context, req *http.Request, original *http.Response, n *mediaNetwork, start int64, buf []byte, total int64) bool {
+func (b *httpsBridge) fetchRange(parent context.Context, req *http.Request, original *http.Response, n *mediaNetwork, start int64, buf []byte, total int64, ready chan<- int) bool {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	end := start + int64(len(buf)) - 1
+	pos := 0
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 && waitRetry(ctx, attempt-1) != nil {
 			return false
@@ -170,7 +188,23 @@ func (b *httpsBridge) fetchRange(parent context.Context, req *http.Request, orig
 			}
 			return false
 		}
-		_, err = io.ReadFull(resp.Body, buf)
+		for pos < len(buf) {
+			next := min(len(buf), pos+rangeDelivery)
+			_, err = io.ReadFull(resp.Body, buf[pos:next])
+			if err != nil {
+				// Discard only the incomplete, unpublished batch. Retrying must
+				// never overwrite bytes already published to the consumer.
+				break
+			}
+			start += int64(next - pos)
+			pos = next
+			select {
+			case ready <- pos:
+			case <-ctx.Done():
+				resp.Body.Close()
+				return false
+			}
+		}
 		resp.Body.Close()
 		if err == nil {
 			return true
