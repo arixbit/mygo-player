@@ -6,6 +6,8 @@ English | [中文文档](README_ZH.md)
 
 A native video player plugin for [MyGo](https://github.com/egoist/mygo), powered by libmpv (zero cgo on desktops, GPU rendering on macOS, iOS, and Android). Use it for MKV and other media formats, multiple audio and subtitle tracks, or streams that need authentication. MyGo's built-in `ui/video` is suitable for simple clips and web playback.
 
+For the iOS frame-sharing path, resource reuse behavior, measured results, and compatibility fallbacks, see [iOS playback performance notes (Chinese)](docs/ios-playback-performance.md).
+
 ![Example player with subtitles and an audio track menu over a 4K video](docs/screenshot.webp)
 
 Sample footage: *Big Buck Bunny* (© 2008 Blender Foundation, CC-BY 3.0).

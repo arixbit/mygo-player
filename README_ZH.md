@@ -6,6 +6,8 @@
 
 面向 [MyGo](https://github.com/egoist/mygo) 的跨端原生视频播放器插件，使用 libmpv（桌面端零 cgo，macOS / iOS / Android 支持 GPU 渲染）。适合播放 MKV 等媒体、切换多音轨与 ASS/SRT 字幕、访问需要鉴权的流媒体。简单短片和网页播放可使用 MyGo 内置的 `ui/video`。
 
+iOS 的帧共享实现、资源复用、实测数据和兼容性回退见 [iOS 播放实现与性能说明](docs/ios-playback-performance.md)。
+
 ![示例播放器在 4K 视频上叠加字幕和音轨菜单](docs/screenshot.webp)
 
 演示片段为 *Big Buck Bunny*（© 2008 Blender Foundation，CC-BY 3.0）。

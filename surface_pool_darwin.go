@@ -17,7 +17,7 @@ const (
 
 type surfaceSlot struct {
 	surface uintptr
-	tex     uint32 // Persistent GL texture and FBO on macOS.
+	tex     uint32 // Persistent GL texture and FBO when supported.
 	fbo     uint32
 }
 

@@ -563,13 +563,13 @@ func (r *iosRenderer) run(ready chan<- error) {
 
 	pool := newSurfacePool(
 		func(w, h int) (*surfaceSlot, error) {
-			surface, rc := iosgl.NewSurface(w, h)
+			surface, texture, fbo, rc := iosgl.NewSurface(w, h)
 			if rc != 0 {
 				return nil, fmt.Errorf("player: iOS IOSurface(%dx%d) failed (%d)", w, h, rc)
 			}
-			return &surfaceSlot{surface: surface}, nil
+			return &surfaceSlot{surface: surface, tex: texture, fbo: fbo}, nil
 		},
-		func(s *surfaceSlot) { iosgl.ReleaseSurface(s.surface) },
+		func(s *surfaceSlot) { iosgl.ReleaseSurface(s.surface, s.tex, s.fbo) },
 		func(s *surfaceSlot) bool {
 			res, _, _ := purego.SyscallN(iosGL.symIOSurfaceIsInUse, s.surface)
 			return uint8(res) != 0
@@ -626,9 +626,13 @@ func (r *iosRenderer) run(ready chan<- error) {
 			}
 			return false
 		}
-		binding, rc := texCache.BindSurface(slot.surface, w, h)
-		if rc != 0 {
-			return false
+		binding := iosgl.Binding{FBO: slot.fbo}
+		if slot.fbo == 0 {
+			var rc int32
+			binding, rc = texCache.BindSurface(slot.surface, w, h)
+			if rc != 0 {
+				return false
+			}
 		}
 
 		fbo = mpv.OpenGLFBO{
@@ -641,7 +645,9 @@ func (r *iosRenderer) run(ready chan<- error) {
 		flags, target, ok := rctx.NextFrameInfo()
 		err = rctx.Render(renderParams[:])
 		syncIOSRenderedFrame()
-		texCache.UnbindSurface(binding)
+		if slot.fbo == 0 {
+			texCache.UnbindSurface(binding)
+		}
 		if err != nil {
 			return false
 		}
@@ -667,7 +673,10 @@ func syncIOSRenderedFrame() {
 			if iosGL.symGLFlush != 0 {
 				purego.SyscallN(iosGL.symGLFlush)
 			}
-			status, _, _ := purego.SyscallN(iosGL.symGLClientWaitSync, fence, uintptr(glSyncFlushCommandsBit), uintptr(fenceWaitTimeoutNS))
+			// Limit the CPU-intensive fence wait to one 120 Hz refresh.
+			// On timeout glFinish still completes the writes before Metal reads.
+			const fenceWait = time.Second / 120
+			status, _, _ := purego.SyscallN(iosGL.symGLClientWaitSync, fence, uintptr(glSyncFlushCommandsBit), uintptr(fenceWait))
 			purego.SyscallN(iosGL.symGLDeleteSync, fence)
 			if uint32(status) == glAlreadySignaled || uint32(status) == glConditionSatisfied {
 				return
