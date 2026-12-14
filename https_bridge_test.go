@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os/exec"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -209,7 +211,8 @@ func TestHTTPSBridgeRewritesHLSAndEncryptedKeyURIs(t *testing.T) {
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 			w.Header().Set("Content-Encoding", "gzip")
 			gz := gzip.NewWriter(w)
-			_, _ = gz.Write([]byte("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nvariant/index.m3u8\n"))
+			io.WriteString(gz, "#EXTM3U\n"+strings.Repeat("# playlist comment\n", 300))
+			io.WriteString(gz, "#EXT-X-STREAM-INF:BANDWIDTH=800000\nvariant/index.m3u8\n")
 			_ = gz.Close()
 		case "/hls/variant/index.m3u8":
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
@@ -244,8 +247,14 @@ func TestHTTPSBridgeRewritesHLSAndEncryptedKeyURIs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	masterBody, _ := io.ReadAll(resp.Body)
+	masterBody, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.ContentLength != int64(len(masterBody)) || len(resp.TransferEncoding) != 0 {
+		t.Errorf("GET rewritten gzip playlist: length=%d transfer=%v, want %d bytes without chunking", resp.ContentLength, resp.TransferEncoding, len(masterBody))
+	}
 
 	var variantURL string
 	for _, line := range strings.Split(string(masterBody), "\n") {
@@ -521,9 +530,99 @@ func TestHTTPSBridgePlayerNetworkPlayback(t *testing.T) {
 	}
 }
 
-func TestHTTPSBridgePlaylistRepresentationHeaders(t *testing.T) {
-	source := "#EXTM3U\n#EXTINF:2,\nsegment.ts\n"
+func TestHTTPSBridgeHLSProbeWindow(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const variant = "#EXT-X-STREAM-INF:BANDWIDTH=800000\nvideo.m3u8\n"
+		switch r.URL.Path {
+		case "/single.m3u8":
+			io.WriteString(w, "#EXTM3U\n"+variant)
+		case "/multi.m3u8":
+			io.WriteString(w, "#EXTM3U\n"+variant+"#EXT-X-STREAM-INF:BANDWIDTH=400000\nlow.m3u8\n")
+		default:
+			io.WriteString(w, "#EXTM3U\n#EXTINF:4,\nvideo.ts\n")
+		}
+	}))
+	defer srv.Close()
+	b := newTestTLSBridge(t, srv)
+	var loading atomic.Bool
+	b.isLoading = loading.Load
+	var probes atomic.Int32
+	b.probeClient.Transport.(*http.Transport).Proxy = func(*http.Request) (*url.URL, error) {
+		probes.Add(1)
+		return nil, nil
+	}
+	for _, tc := range []struct {
+		name string
+		want int32
+	}{{"multi", 1}, {"single", 0}} {
+		loading.Store(true)
+		root, err := b.Register(srv.URL+"/"+tc.name+".m3u8", nil, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		child := strings.Split(bridgeGET(t, root), "\n")[2]
+		bridgeGET(t, child)
+		if got := probes.Swap(0); got != tc.want {
+			t.Errorf("%s: got %d probe requests, want %d", tc.name, got, tc.want)
+		}
+		loading.Store(false)
+		bridgeGET(t, child)
+		if probes.Load() != 0 {
+			t.Fatal("probe transport still active after track selection")
+		}
+	}
+}
+
+func TestHTTPSBridgeHLSSeparateAudio(t *testing.T) {
+	ffmpeg := requireLibMPVAndFFmpeg(t)
+	clip := genClip(t, ffmpeg, "source.mp4", clipSpec{dur: 4})
+	dir := filepath.Dir(clip)
+	cmd := exec.Command(ffmpeg, "-v", "error", "-i", clip,
+		"-map", "0:v", "-c", "copy", filepath.Join(dir, "video.ts"),
+		"-map", "0:a", "-c", "copy", filepath.Join(dir, "audio.ts"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("split HLS segments: %v\n%s", err, out)
+	}
+	files := http.FileServer(http.Dir(dir))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/master.m3u8":
+			io.WriteString(w, "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n"+
+				"#EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO=\"a\"\nvideo.m3u8\n")
+		case "/audio.m3u8", "/video.m3u8":
+			io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n")
+			if r.URL.Path == "/audio.m3u8" {
+				// A long child playlist used to trigger EOF retries before video opened.
+				io.WriteString(w, strings.Repeat("# audio rendition\n", 300))
+			}
+			fmt.Fprintf(w, "#EXTINF:4,\n%s.ts\n#EXT-X-ENDLIST\n", strings.TrimSuffix(r.URL.Path, ".m3u8"))
+		default:
+			files.ServeHTTP(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	original := useHTTPSBridge
+	useHTTPSBridge = true
+	t.Cleanup(func() { useHTTPSBridge = original })
+	p := newTestPlayer(t, Options{})
+	if err := p.Open(srv.URL + "/master.m3u8"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 8*time.Second, "HLS video with a separate audio track", func() bool {
+		s := p.Snapshot()
+		return s.Position > 0 && s.VideoWidth > 0 && s.AudioTrackID > 0
+	})
+}
+
+func TestHTTPSBridgePlaylistRepresentationHeaders(t *testing.T) {
+	// The rewritten body must exceed net/http's automatic length buffer.
+	// Exercise both URI attributes and ordinary segment lines.
+	source := "\uFEFF#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n" +
+		strings.Repeat("#EXTINF:2,\r\n音频片段.aac?q=123\r\n", 64) + "#EXT-X-ENDLIST"
+	var requests atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		w.Header().Set("ETag", `"upstream-playlist"`)
 		http.ServeContent(w, r, "list.m3u8", time.Time{}, strings.NewReader(source))
@@ -534,19 +633,29 @@ func TestHTTPSBridgePlaylistRepresentationHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const prefix = "#EXTM3U\n#EXTINF:2,\nhttp://127.0.0.1:"
+	const prefix = "#EXTM3U\n#EXT-X-MAP:URI=\"http://127.0.0.1:"
 	full := bridgeGET(t, media)
-	if !strings.HasPrefix(full, prefix) {
-		t.Fatal("missing rewritten segment")
+	if !strings.HasPrefix(full, prefix) || strings.Count(full, "http://127.0.0.1:") != 65 || !strings.HasSuffix(full, "#EXT-X-ENDLIST") {
+		t.Fatal("incomplete playlist rewrite")
 	}
-	for _, method := range []string{http.MethodGet, http.MethodHead} {
+	for _, tc := range []struct {
+		method, byteRange string
+		wantRequests      int32
+	}{
+		{http.MethodGet, "bytes=0-", 1},
+		{http.MethodGet, "bytes=0-12", 2},
+		{http.MethodGet, "bytes=12-", 2},
+		{http.MethodHead, "", 2},
+	} {
+		method := tc.method
 		req, err := http.NewRequest(method, media, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if method == http.MethodGet {
-			req.Header.Set("Range", "bytes=0-12")
+		if tc.byteRange != "" {
+			req.Header.Set("Range", tc.byteRange)
 		}
+		requests.Store(0)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -556,8 +665,14 @@ func TestHTTPSBridgePlaylistRepresentationHeaders(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if resp.StatusCode != http.StatusOK || (resp.ContentLength >= 0 && resp.ContentLength != int64(len(full))) || resp.Header.Get("Content-Range") != "" || resp.Header.Get("ETag") == `"upstream-playlist"` {
-			t.Errorf("%s rewritten playlist status=%d length=%d headers=%v", method, resp.StatusCode, resp.ContentLength, resp.Header)
+		if got := requests.Load(); got != tc.wantRequests {
+			t.Errorf("%s %s: got %d upstream requests, want %d", method, tc.byteRange, got, tc.wantRequests)
+		}
+		if resp.ContentLength != int64(len(full)) || len(resp.TransferEncoding) != 0 {
+			t.Errorf("%s rewritten playlist: length=%d transfer=%v, want %d bytes without chunking", method, resp.ContentLength, resp.TransferEncoding, len(full))
+		}
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Range") != "" || resp.Header.Get("ETag") == `"upstream-playlist"` {
+			t.Errorf("%s rewritten playlist status=%d headers=%v", method, resp.StatusCode, resp.Header)
 		}
 		if method == http.MethodGet && !bytes.HasPrefix(body, []byte(prefix)) {
 			t.Error("partial request did not receive the rewritten playlist")
