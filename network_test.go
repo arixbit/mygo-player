@@ -96,11 +96,19 @@ func TestNetworkRangeWindow(t *testing.T) {
 
 func TestNetworkRangeFallback(t *testing.T) {
 	payload := bytes.Repeat([]byte("A"), 4*rangeChunk)
-	for _, mode := range []string{"disabled", "ignored", "incorrect", "changed", "resume", "small"} {
+	for _, mode := range []string{"disabled", "ignored", "incorrect", "changed", "resume", "small", "missing", "weak", "timestamp"} {
 		t.Run(mode, func(t *testing.T) {
 			var parts atomic.Int32
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("ETag", `"v1"`)
+				switch mode {
+				case "missing":
+				case "weak":
+					w.Header().Set("ETag", `W/"v1"`)
+				case "timestamp":
+					w.Header().Set("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+				default:
+					w.Header().Set("ETag", `"v1"`)
+				}
 				if part := r.Header.Get("Range"); part != "" {
 					parts.Add(1)
 					switch mode {
@@ -111,6 +119,8 @@ func TestNetworkRangeFallback(t *testing.T) {
 						return
 					case "changed":
 						w.Header().Set("ETag", `"v2"`)
+						fallthrough
+					case "missing", "weak", "timestamp":
 						r.Header.Del("If-Range")
 						http.ServeContent(w, r, "video.mp4", time.Time{}, bytes.NewReader(bytes.Repeat([]byte("B"), len(payload))))
 						return
@@ -158,9 +168,9 @@ func TestNetworkRangeFallback(t *testing.T) {
 				t.Fatalf("invalid fallback: length=%d err=%v", len(data), err)
 			}
 			switch mode {
-			case "disabled":
+			case "disabled", "missing", "weak", "timestamp":
 				if parts.Load() != 0 {
-					t.Error("default path prefetched")
+					t.Errorf("%s made %d extra range requests, want 0", mode, parts.Load())
 				}
 			case "ignored", "small":
 				if parts.Load() != 1 {
@@ -220,6 +230,100 @@ func TestNetworkHLSPrefetch(t *testing.T) {
 	if n.meter.speed(time.Now()) > int64(len(playlist)+len("firstsecond")) {
 		t.Error("cache hit counted twice")
 	}
+}
+
+func TestNetworkHLSStreamPending(t *testing.T) {
+	t.Run("finish", func(t *testing.T) { testHLSStreamPending(t, false) })
+	t.Run("disconnect", func(t *testing.T) { testHLSStreamPending(t, true) })
+}
+
+func testHLSStreamPending(t *testing.T, disconnect bool) {
+	t.Helper()
+	// The origin won't send the tail until the player gets the prefix.
+	const playlist = "#EXTM3U\n#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n#EXT-X-ENDLIST\n"
+	release := make(chan struct{})
+	var canceled atomic.Bool
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.m3u8":
+			io.WriteString(w, playlist)
+		case "/a.ts":
+			io.WriteString(w, "a")
+		case "/b.ts":
+			hits.Add(1)
+			io.WriteString(w, "first bytes")
+			w.(http.Flusher).Flush()
+			select {
+			case <-release:
+				io.WriteString(w, " and tail")
+			case <-r.Context().Done():
+				canceled.Store(true)
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	b := newTestTLSBridge(t, srv)
+	root, n := registerAccelerated(t, b, srv.URL+"/index.m3u8")
+	lines := strings.Split(bridgeGET(t, root), "\n")
+	bridgeGET(t, lines[2])
+	waitFor(t, 2*time.Second, "prefetched prefix", func() bool {
+		return n.meter.speed(time.Now()) >= int64(len(playlist)+len("afirst bytes"))
+	})
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(lines[4])
+	if err != nil {
+		t.Fatalf("get in-flight segment before tail: %v", err)
+	}
+	defer resp.Body.Close()
+	prefix := make([]byte, len("first bytes"))
+	if _, err := io.ReadFull(resp.Body, prefix); err != nil || string(prefix) != "first bytes" {
+		t.Fatalf("prefix = %q, err = %v, want first bytes", prefix, err)
+	}
+	if disconnect {
+		resp.Body.Close()
+		waitFor(t, 2*time.Second, "cancel in-flight upstream after player disconnect", canceled.Load)
+		return
+	}
+	close(release)
+	tail, err := io.ReadAll(resp.Body)
+	if err != nil || string(tail) != " and tail" || hits.Load() != 1 {
+		t.Fatalf("tail = %q, err = %v, hits = %d, want one complete stream", tail, err, hits.Load())
+	}
+}
+
+func TestNetworkHLSSeekWindow(t *testing.T) {
+	const playlist = "#EXTM3U\n#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n#EXTINF:4,\nc.ts\n" +
+		"#EXTINF:4,\nd.ts\n#EXTINF:4,\ne.ts\n#EXTINF:4,\nf.ts\n#EXT-X-ENDLIST\n"
+	var started, canceled, ahead atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.m3u8":
+			io.WriteString(w, playlist)
+		case "/c.ts":
+			started.Add(1)
+			<-r.Context().Done()
+			canceled.Add(1)
+		case "/e.ts", "/f.ts":
+			ahead.Add(1)
+		default:
+			io.WriteString(w, r.URL.Path)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	b := newTestTLSBridge(t, srv)
+	root, n := registerAccelerated(t, b, srv.URL+"/index.m3u8")
+	lines := strings.Split(bridgeGET(t, root), "\n")
+	bridgeGET(t, lines[2])
+	waitFor(t, 2*time.Second, "buffered b.ts and pending c.ts", func() bool {
+		return started.Load() == 1 && n.meter.speed(time.Now()) >= int64(len(playlist)+len("/a.ts/b.ts"))
+	})
+	if got := bridgeGET(t, lines[8]); got != "/d.ts" {
+		t.Fatalf("seek target = %q, want /d.ts", got)
+	}
+	waitFor(t, 2*time.Second, "cancel c.ts and prefetch e.ts/f.ts after seek", func() bool {
+		return canceled.Load() == 1 && ahead.Load() == 2
+	})
 }
 
 func TestNetworkHLSGuardsAndCancellation(t *testing.T) {
@@ -325,6 +429,7 @@ func TestNetworkRangeCancel(t *testing.T) {
 	started, ended := make(chan struct{}), make(chan struct{})
 	payload := make([]byte, 2*rangeChunk)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"stable"`)
 		if r.Header.Get("Range") == "" {
 			http.ServeContent(w, r, "movie.mkv", time.Time{}, bytes.NewReader(payload))
 			return

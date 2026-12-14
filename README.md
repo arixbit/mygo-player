@@ -91,7 +91,9 @@ err := p.Open("https://media.example.com/movie.mp4", player.OpenOptions{
 })
 ```
 
-Acceleration defaults to off on every `Open`. Enabling it routes HTTP(S) media through the Go loopback bridge on desktop, iOS, and Android. For large files with range support, the bridge streams the first 1 MiB and reads subsequent chunks with up to six concurrent requests. For ordinary HLS VOD it prefetches up to two segments, retaining at most 8 MiB each. Live and byte-range playlists skip segment prefetch. Read-ahead can consume extra data. Leave it off for metered connections, live streams and sources already using a download proxy.
+Acceleration defaults to off on every `Open`. Enabling it routes HTTP(S) media through the Go loopback bridge on desktop, iOS, and Android. For large files with range support and a strong `ETag`, the bridge streams the first 1 MiB and reads subsequent chunks with up to six concurrent requests. Without a reliable version identifier it keeps reading the original response.
+
+For ordinary HLS VOD the bridge prefetches up to two segments, retaining at most 8 MiB each. Playback can consume a segment as it downloads. Seeking cancels obsolete prefetches in the same playlist. Live and byte-range playlists skip segment prefetch. Read-ahead can consume extra data. Leave it off for metered connections, live streams and sources already using a download proxy.
 
 Poll `p.Snapshot().DownloadSpeed` for upstream response body bytes read over roughly the last second (B/s). Prefetch counts once, including when the player later reads those bytes from memory. Idle, stopped and non-accelerated sessions report zero. This measures upstream reads independently of libmpv's `PlaybackStats.CacheSpeed`.
 

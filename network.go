@@ -14,13 +14,13 @@ type mediaNetwork struct {
 	ranges sync.Mutex // Only one read-ahead window per media, even during seeks.
 
 	mu         sync.Mutex
-	next       map[segment]segment
+	links      map[segment]segmentLink
 	indexBytes int
 	pending    map[segment]*segmentRead
 }
 
 func newMediaNetwork() *mediaNetwork {
-	return &mediaNetwork{next: make(map[segment]segment), pending: make(map[segment]*segmentRead)}
+	return &mediaNetwork{links: make(map[segment]segmentLink), pending: make(map[segment]*segmentRead)}
 }
 
 // Sample on upstream reads, not on writes to the loopback socket. Ten short

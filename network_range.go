@@ -20,7 +20,7 @@ const (
 func (b *httpsBridge) serveRanges(w http.ResponseWriter, req *http.Request, resp *http.Response, network *mediaNetwork) bool {
 	if req.Method != http.MethodGet || resp.ContentLength < 2*rangeChunk ||
 		resp.Header.Get("Content-Encoding") != "" || isHLSResponse(resp) ||
-		strings.Contains(req.Header.Get("Range"), ",") {
+		strings.Contains(req.Header.Get("Range"), ",") || !hasStrongETag(resp.Header) {
 		return false
 	}
 	start, end, total := int64(0), resp.ContentLength-1, resp.ContentLength
@@ -108,6 +108,25 @@ func (b *httpsBridge) serveRanges(w http.ResponseWriter, req *http.Request, resp
 	}
 }
 
+// Weak tags and second-resolution timestamps can match different bytes.
+// Without one strong validator, keep reading the original response.
+func hasStrongETag(h http.Header) bool {
+	tags := h.Values("ETag")
+	if len(tags) != 1 {
+		return false
+	}
+	tag := tags[0]
+	if len(tag) < 2 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return false
+	}
+	for i := 1; i < len(tag)-1; i++ {
+		if tag[i] <= ' ' || tag[i] == '"' || tag[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func parseRange(value string, start, end, total *int64) bool {
 	_, err := fmt.Sscanf(value, "bytes %d-%d/%d", start, end, total)
 	return err == nil && *start >= 0 && *end >= *start && *total > *end &&
@@ -117,26 +136,19 @@ func parseRange(value string, start, end, total *int64) bool {
 func rangeRequest(ctx context.Context, req *http.Request, original *http.Response, start, end int64) *http.Request {
 	part := req.Clone(ctx)
 	part.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	if etag := original.Header.Get("ETag"); strings.HasPrefix(etag, "\"") {
-		part.Header.Set("If-Range", etag)
-	} else if modified := original.Header.Get("Last-Modified"); modified != "" {
-		part.Header.Set("If-Range", modified)
-	}
+	part.Header.Set("If-Range", original.Header.Get("ETag"))
 	return part
 }
 
 func validRange(resp, original *http.Response, start, end, total int64) bool {
 	if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Encoding") != "" ||
+		!hasStrongETag(resp.Header) || resp.Header.Get("ETag") != original.Header.Get("ETag") ||
 		resp.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", start, end, total) ||
 		(resp.ContentLength >= 0 && resp.ContentLength != end-start+1) {
 		return false
 	}
-	for _, key := range []string{"ETag", "Last-Modified"} {
-		if v := original.Header.Get(key); v != "" && resp.Header.Get(key) != v {
-			return false
-		}
-	}
-	return true
+	modified := original.Header.Get("Last-Modified")
+	return modified == "" || resp.Header.Get("Last-Modified") == modified
 }
 
 func (b *httpsBridge) fetchRange(parent context.Context, req *http.Request, original *http.Response, n *mediaNetwork, start int64, buf []byte, total int64) bool {
