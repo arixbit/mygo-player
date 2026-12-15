@@ -6,6 +6,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -341,6 +342,34 @@ func TestShortcuts(t *testing.T) {
 	tt.Key(0, ui.KeyC)
 	if f.snap.SubTrackID != 1 {
 		t.Error("C should bring the subtitles back")
+	}
+}
+
+func TestEscapeRouting(t *testing.T) {
+	a := newDemoApp(newFakePlayer(), ui.Box)
+	escaped := false
+	tt := ui.NewTester(func() {
+		// Later shortcuts take precedence. This fallback runs only if
+		// neither the menu nor the player claimed Escape.
+		ui.Shortcut(0, ui.KeyEscape, func() { escaped = true })
+		a.view()
+	}, 960, 600)
+	t.Cleanup(tt.Close)
+	a.open("/movies/movie.mkv", nil)
+	tt.Frame()
+	if err := tt.Click("Playback Speed"); err != nil {
+		t.Fatal(err)
+	}
+	if !a.speedOpen.Peek() {
+		t.Fatal("speed menu did not open")
+	}
+	tt.Key(0, ui.KeyEscape)
+	if escaped || a.speedOpen.Peek() {
+		t.Fatal("the menu should handle the first Escape")
+	}
+	tt.Key(0, ui.KeyEscape)
+	if escaped != (runtime.GOOS == "android") {
+		t.Fatalf("Escape reached fallback on %s: %v", runtime.GOOS, escaped)
 	}
 }
 

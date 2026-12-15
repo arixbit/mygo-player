@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"time"
 
@@ -282,6 +283,11 @@ func (a *demoApp) shortcuts() {
 		}
 	})
 	for _, key := range []ui.Key{ui.KeySpace, ui.KeyK, ui.KeyLeft, ui.KeyRight, ui.KeyUp, ui.KeyDown, ui.KeyM, ui.KeyC, ui.KeyF, ui.KeyEscape} {
+		// Android dispatches Back as Escape first. Registering a shortcut
+		// consumes it even when the handler returns without doing anything.
+		if runtime.GOOS == "android" && key == ui.KeyEscape {
+			continue
+		}
 		ui.Shortcut(0, key, func() {
 			if c.FocusTakesText() || !a.state.Peek().has || a.anyMenuOpen() {
 				return
