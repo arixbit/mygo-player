@@ -78,7 +78,12 @@ func TestAndroidSurfaceCancel(t *testing.T) {
 					r.close()
 					r.OnAvailable(2, 400, 300)
 				case "replace":
+					before := len(log.snapshot(&r))
 					r.OnAvailable(2, 400, 300)
+					want := []string{"android-surface-size=400x300", "wid=2", "vo=gpu"}
+					if got := log.snapshot(&r)[before:]; !slices.Equal(got, want) {
+						t.Fatalf("direct replacement writes = %v, want %v", got, want)
+					}
 				}
 				n := len(log.snapshot(&r))
 				r.RequestRedraw()

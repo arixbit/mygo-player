@@ -33,9 +33,6 @@ func (r *androidSurface) OnAvailable(surfaceRef int64, width, height int) {
 		r.mu.Unlock()
 		return
 	}
-	if r.surfaceRef != 0 && r.surfaceRef != surfaceRef {
-		r.detachLocked()
-	}
 	r.surfaceRef = surfaceRef
 	r.resizeLocked(width, height)
 	_ = r.client.SetPropertyInt64("wid", surfaceRef)
