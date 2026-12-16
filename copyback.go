@@ -52,16 +52,11 @@ func (w *copyBackWatch) check(p *Player, now time.Time) {
 		w.last = time.Time{}
 		return
 	}
-	var attempted bool
 	var switchErr error
 	defer func() {
 		p.cmdMu.Unlock()
-		if log := p.opts.OnLog; attempted && log != nil {
-			if switchErr != nil {
-				log("warn", "player", "D3D11 software fallback: "+switchErr.Error())
-			} else {
-				log("info", "player", "Switched to software decoding after sustained D3D11 frame drops")
-			}
+		if log := p.opts.OnLog; switchErr != nil && log != nil {
+			log("warn", "player", "D3D11 software fallback: "+switchErr.Error())
 		}
 	}()
 	if p.closing.Load() || !p.autoFallback || p.fellBack ||
@@ -97,8 +92,27 @@ func (w *copyBackWatch) check(p *Player, now time.Time) {
 		return
 	}
 	w.disabled = true
-	attempted = true
 	switchErr = p.switchDecoderPausedLocked(HWDecNone)
-	// A timeout waiting for the seek does not undo a successful hwdec write.
+	p.recordCopyBackLocked(switchErr)
+}
+
+func (p *Player) recordCopyBackLocked(switchErr error) {
+	// Restore a successful write on the next Open even if seek or resume failed.
 	p.fellBack = p.configuredHWDec == HWDecNone
+	p.fallbackPending = p.fellBack && switchErr == nil
+}
+
+// Only a hwdec-current notification can confirm activation. A seek can start
+// while the previous decoder is still reported or the property is unavailable.
+func (p *Player) confirmCopyBack(current string) {
+	if current != string(HWDecNone) {
+		return
+	}
+	p.cmdMu.Lock()
+	confirmed := p.fallbackPending && p.fellBack
+	p.fallbackPending = false
+	p.cmdMu.Unlock()
+	if log := p.opts.OnLog; confirmed && log != nil && !p.closing.Load() {
+		log("info", "player", "Switched to software decoding after sustained D3D11 frame drops")
+	}
 }

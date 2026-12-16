@@ -1,8 +1,12 @@
 package player
 
 import (
+	"errors"
 	"testing"
 	"time"
+	"unsafe"
+
+	"github.com/arixbit/mygo-player/internal/mpv"
 )
 
 func TestCopyBackRequiresConsecutiveSlowWindows(t *testing.T) {
@@ -57,5 +61,60 @@ func TestCopyBackCandidate(t *testing.T) {
 		if copyBackCandidate(x, path) {
 			t.Errorf("accepted %s", name)
 		}
+	}
+}
+
+func TestCopyBackConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mode      HWDecMode
+		switchErr error
+		cancel    bool
+		wantLogs  int
+	}{
+		{"seek started", HWDecNone, nil, false, 1},
+		{"write failed", HWDecAutoCopy, errors.New("write failed"), false, 0},
+		{"seek timed out after write", HWDecNone, errors.New("seek timeout"), false, 0},
+		{"resume failed", HWDecNone, errors.New("resume failed"), false, 0},
+		{"superseded by Open or manual mode", HWDecNone, nil, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Player{autoFallback: true, configuredHWDec: tc.mode}
+			logs := 0
+			p.opts.OnLog = func(level, prefix, text string) {
+				if !p.cmdMu.TryLock() {
+					t.Fatal("log callback under command lock")
+				}
+				p.cmdMu.Unlock()
+				if level == "info" {
+					logs++
+				}
+			}
+			p.cmdMu.Lock()
+			p.recordCopyBackLocked(tc.switchErr)
+			p.cmdMu.Unlock()
+			if p.fellBack != (tc.mode == HWDecNone) {
+				t.Fatalf("restore on Open = %v after mode %q", p.fellBack, tc.mode)
+			}
+			notify := func(current string) {
+				data := []byte(current + "\x00")
+				ptr := unsafe.Pointer(&data[0])
+				p.handlePropertyChange(propHWDecCurrent, &mpv.EventProperty{Format: mpv.FormatString, Data: unsafe.Pointer(&ptr)})
+			}
+			notify("d3d11va-copy")
+			p.handlePropertyChange(propHWDecCurrent, &mpv.EventProperty{Format: mpv.FormatNone})
+			notify("")
+			if logs != 0 {
+				t.Fatal("reported success without a confirmed software decoder")
+			}
+			if tc.cancel {
+				p.fellBack = false
+			}
+			notify("no")
+			notify("no")
+			if logs != tc.wantLogs {
+				t.Fatalf("success logs = %d, want %d", logs, tc.wantLogs)
+			}
+		})
 	}
 }

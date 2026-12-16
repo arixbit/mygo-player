@@ -182,6 +182,7 @@ type Player struct {
 	configuredHWDec HWDecMode       // guarded by cmdMu; initial or SetHWDec mode
 	autoFallback    bool            // guarded by cmdMu; only for the Windows default
 	fellBack        bool            // guarded by cmdMu; restore auto-copy on next Open
+	fallbackPending bool            // event loop only; waiting for hwdec-current after a Windows fallback
 	bgDesired       atomic.Bool     // true while app is suspended in background
 	needsHWDecReset atomic.Bool     // forces hardware decoder reinit on foreground resume
 	iosSeekQueued   atomic.Bool     // a user seek has not yet reached mpv's play loop
@@ -1289,8 +1290,8 @@ func (p *Player) waitDecoderSeekLocked(starting bool) error {
 			if seeking {
 				return nil
 			}
-			// A short seek can finish between reads. hwdec-current becomes
-			// available again once the new decoder has produced a frame.
+			// A short seek can finish between reads. A readable property lets
+			// us release the pause, but does not confirm the new decoder.
 			if _, err := p.client.GetPropertyString("hwdec-current"); err == nil {
 				return nil
 			}
@@ -2367,6 +2368,9 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 		p.publishSnapLocked()
 	}
 	p.mu.Unlock()
+	if id == propHWDecCurrent && hasStr && p.fallbackPending {
+		p.confirmCopyBack(p.CurrentHWDec())
+	}
 	if visualDirty {
 		p.markVisualDirty()
 	}
