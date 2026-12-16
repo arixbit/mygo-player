@@ -73,6 +73,8 @@ On iOS, if a visible subtitle is missing a Han glyph and the player found no usa
 
 The example handles `Snapshot.SubtitleFontStatus` in its controls. Custom hosts should show a download button for `SubtitleFontNeedsDownload`, a retry button for `SubtitleFontFailed`, and call `p.DownloadSubtitleFont()` on tap. The player automatically downloads on an online, unmetered connection. Metered connections and Low Data Mode require a tap.
 
+Windows defaults to `auto-copy`. For seekable local 4K60 H.264 files, sustained frame drops with D3D11 copy-back trigger a one-time switch to software decoding for the current file. This can briefly interrupt playback and increase CPU use. The next `Open` retries hardware decoding. Set `Options.HWDec` explicitly (including `player.HWDecAutoCopy`) to disable automatic fallback.
+
 For streaming, pass request headers with each call to `Open`. Per-open headers reset on the next call. Defaults configured on the player continue to apply.
 
 ```go

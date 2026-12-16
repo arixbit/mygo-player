@@ -30,6 +30,8 @@ CGO_ENABLED=0 go run ./examples/player /path/to/video.mkv
 
 `player.View` 参与 MyGo 场景图合成，可用 MyGo 布局将控制栏、弹幕和其他界面元素叠在画面上。[API 参考](https://pkg.go.dev/github.com/arixbit/mygo-player)涵盖选轨、音画与字幕微调、章节、硬解、缓冲寻帧、截图和播放统计。
 
+Windows 默认使用 `auto-copy`。播放可定位的本地 4K60 H.264 文件时，如果 D3D11 回读路径持续掉帧，播放器会为当前文件切换一次软解。切换时可能短暂停顿，CPU 占用也可能增加。下次 `Open` 会重新尝试硬解。显式设置 `Options.HWDec`（包括 `player.HWDecAutoCopy`）可关闭自动回退。
+
 播放鉴权流时随每次 `Open` 传入请求头。下次调用会重置单次请求头，播放器的默认请求头继续生效。
 
 ```go

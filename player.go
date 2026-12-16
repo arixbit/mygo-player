@@ -180,6 +180,8 @@ type Player struct {
 	closing         atomic.Bool
 	closed          atomic.Bool
 	configuredHWDec HWDecMode       // guarded by cmdMu; initial or SetHWDec mode
+	autoFallback    bool            // guarded by cmdMu; only for the Windows default
+	fellBack        bool            // guarded by cmdMu; restore auto-copy on next Open
 	bgDesired       atomic.Bool     // true while app is suspended in background
 	needsHWDecReset atomic.Bool     // forces hardware decoder reinit on foreground resume
 	iosSeekQueued   atomic.Bool     // a user seek has not yet reached mpv's play loop
@@ -377,6 +379,7 @@ func New(opts ...Options) (*Player, error) {
 		networkReconnect: networkReconnect,
 		customLavfOpts:   customLavfOpts,
 		configuredHWDec:  hwdec,
+		autoFallback:     runtime.GOOS == "windows" && opt.HWDec == "" && opt.ExtraOptions["hwdec"] == "",
 		releaseReady:     make(chan struct{}),
 		defaultHeaders:   maps.Clone(opt.HTTPHeaders),
 		defaultUA:        opt.UserAgent,
@@ -680,6 +683,12 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 		_ = p.client.SetPropertyStringList("sub-files", nil)
 	}
 
+	if p.fellBack {
+		if err := p.applyHWDecLocked(HWDecAutoCopy); err != nil {
+			return false, err
+		}
+		p.fellBack = false
+	}
 	p.markVisualDirty()
 	p.statsMetaGen.Add(1)
 	p.ssCache = screenshotCache{}
@@ -1167,6 +1176,7 @@ func (p *Player) SetReferrer(ref string) error {
 // On iOS, switching during playback requires a seekable source or a cached
 // playback position. Otherwise it returns an error wrapping errors.ErrUnsupported.
 func (p *Player) SetHWDec(mode HWDecMode) error {
+	useDefault := mode == ""
 	if mode == "" {
 		mode = defaultHWDec()
 	}
@@ -1185,7 +1195,12 @@ func (p *Player) SetHWDec(mode HWDecMode) error {
 		if runtime.GOOS == "ios" && !p.bgDesired.Load() {
 			return p.switchIOSHWDecLocked(mode)
 		}
-		return p.applyHWDecLocked(mode)
+		if err := p.applyHWDecLocked(mode); err != nil {
+			return err
+		}
+		p.autoFallback = runtime.GOOS == "windows" && useDefault
+		p.fellBack = false
+		return nil
 	})
 }
 
@@ -1214,7 +1229,7 @@ func (p *Player) switchIOSHWDecLocked(mode HWDecMode) (err error) {
 	}
 	// A previous seek needs a valid video timestamp before another decoder
 	// reinit can target it. Otherwise playback jumps to the next keyframe.
-	if err := p.waitIOSDecoderSeekLocked(false); err != nil {
+	if err := p.waitDecoderSeekLocked(false); err != nil {
 		return err
 	}
 	// Without a keyframe to rewind to, reinit discards the working decoder
@@ -1233,6 +1248,13 @@ func (p *Player) switchIOSHWDecLocked(mode HWDecMode) (err error) {
 			return fmt.Errorf("player: cannot switch decoder outside the seekable range: %w", errors.ErrUnsupported)
 		}
 	}
+	return p.switchDecoderPausedLocked(mode)
+}
+
+// mpv may feed non-keyframes to the new decoder before its internal seek.
+// Keep playback paused until the seek starts, preserving a user pause.
+func (p *Player) switchDecoderPausedLocked(mode HWDecMode) (err error) {
+	c := p.client
 	paused, err := c.GetPropertyFlag("pause")
 	if err != nil {
 		return err
@@ -1250,11 +1272,11 @@ func (p *Player) switchIOSHWDecLocked(mode HWDecMode) (err error) {
 	if err := p.applyHWDecLocked(mode); err != nil {
 		return err
 	}
-	return p.waitIOSDecoderSeekLocked(true)
+	return p.waitDecoderSeekLocked(true)
 }
 
 // Read mpv directly: SetHWDec may itself be called from the event goroutine.
-func (p *Player) waitIOSDecoderSeekLocked(starting bool) error {
+func (p *Player) waitDecoderSeekLocked(starting bool) error {
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for !p.closing.Load() {
 		// Sample the queue first. EventSeek may arrive during the property read.
@@ -1306,6 +1328,9 @@ func (p *Player) SetPropertyString(name, value string) error {
 		p.ssCache = screenshotCache{}
 		if err := p.client.SetPropertyString(name, value); err != nil {
 			return err
+		}
+		if name == "hwdec" || name == "options/hwdec" {
+			p.autoFallback, p.fellBack = false, false
 		}
 		if fontOption {
 			p.finishSubtitleFontWatchLocked()
@@ -1889,6 +1914,7 @@ func splitHTTPHeaders(headers map[string]string, ua, ref string) (fields []strin
 }
 
 func (p *Player) eventLoop() {
+	var watch copyBackWatch
 	p.eventGID.Store(curGoroutineID())
 	defer func() {
 		if p.closing.Load() {
@@ -1989,6 +2015,19 @@ func (p *Player) eventLoop() {
 		case mpv.EventPropertyChange:
 			if ev.Data != nil {
 				p.handlePropertyChange(ev.ReplyUserdata, (*mpv.EventProperty)(ev.Data))
+			}
+		}
+		if runtime.GOOS == "windows" && !p.closing.Load() {
+			switch ev.ID {
+			case mpv.EventStartFile, mpv.EventSeek, mpv.EventPlaybackRestart, mpv.EventVideoReconfig:
+				watch = copyBackWatch{}
+			case mpv.EventPropertyChange:
+				switch ev.ReplyUserdata {
+				case propPause, propPausedForCache, propSpeed, propHWDecCurrent:
+					watch = copyBackWatch{}
+				case propTimePos:
+					watch.check(p, time.Now())
+				}
 			}
 		}
 	}

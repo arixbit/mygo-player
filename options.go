@@ -191,6 +191,9 @@ func (s State) String() string {
 type Options struct {
 	// HWDec configures hardware decoding. Defaults to HWDecVideoToolboxCopy
 	// on iOS, HWDecAutoSafe on macOS, and HWDecAutoCopy on Windows and Linux.
+	// On Windows, leaving HWDec empty allows a one-time software fallback
+	// for sustained D3D11 frame drops in local, seekable 4K60 H.264 files.
+	// Set HWDec explicitly (including HWDecAutoCopy) to opt out.
 	HWDec HWDecMode
 	// Quality selects a built-in scaling and HDR tone-mapping preset
 	// (QualityDefault, QualityFast, QualityBalanced, QualityHigh).
