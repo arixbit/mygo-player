@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 
 	"github.com/egoist/mygo/native"
 	"github.com/egoist/mygo/ui"
@@ -107,19 +106,9 @@ func defaultAudioOutput() string { return "" }
 // ui.NativeView and hands its JNI Surface global reference directly to
 // libmpv's wid for zero-copy MediaCodec + OpenGL ES presentation.
 type androidRenderer struct {
-	client  *mpv.Client
-	onFrame func()
-
+	androidSurface
 	surface mobilempv.Surface
 	attach  io.Closer
-
-	mu         sync.Mutex
-	closed     bool
-	surfaceRef int64
-
-	frameW atomic.Int32
-	frameH atomic.Int32
-	frames atomic.Uint64
 }
 
 func newRenderer(client *mpv.Client, onFrame func()) (*native.Texture, frameRenderer, error) {
@@ -128,75 +117,20 @@ func newRenderer(client *mpv.Client, onFrame func()) (*native.Texture, frameRend
 		return nil, nil, fmt.Errorf("player: create Android video surface: %w", err)
 	}
 	r := &androidRenderer{
-		client:  client,
-		onFrame: onFrame,
-		surface: surf,
+		androidSurface: androidSurface{client: client, onFrame: onFrame},
+		surface:        surf,
 	}
 	r.attach = surf.Attach(r)
 	return nil, r, nil
 }
 
-// OnAvailable implements mobilempv.SurfaceCallbacks.
-func (r *androidRenderer) OnAvailable(surfaceRef int64, width int, height int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed || surfaceRef == 0 {
-		return
-	}
-	r.surfaceRef = surfaceRef
-	r.frameW.Store(int32(width))
-	r.frameH.Store(int32(height))
-
-	if width > 0 && height > 0 {
-		_ = r.client.SetPropertyString("android-surface-size", fmt.Sprintf("%dx%d", width, height))
-	}
-	_ = r.client.SetPropertyInt64("wid", surfaceRef)
-	_ = r.client.SetPropertyString("vo", "gpu")
-	r.frames.Add(1)
-	if r.onFrame != nil {
-		r.onFrame()
-	}
-}
-
-// OnSizeChanged implements mobilempv.SurfaceCallbacks.
-func (r *androidRenderer) OnSizeChanged(width int, height int) {
+func (r *androidRenderer) PlatformView() ui.PlatformView {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return
-	}
-	r.frameW.Store(int32(width))
-	r.frameH.Store(int32(height))
-	if width > 0 && height > 0 && r.surfaceRef != 0 {
-		_ = r.client.SetPropertyString("android-surface-size", fmt.Sprintf("%dx%d", width, height))
-	}
-}
-
-// OnDestroyed implements mobilempv.SurfaceCallbacks synchronously so libmpv
-// finishes tearing down vo=gpu and releasing ANativeWindow before Kotlin
-// deletes the JNI global reference and releases the Android Surface.
-func (r *androidRenderer) OnDestroyed() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.surfaceRef == 0 {
-		return
-	}
-	r.surfaceRef = 0
-	if !r.closed {
-		_ = r.client.SetPropertyString("vo", "null")
-		_ = r.client.SetPropertyInt64("wid", 0)
-	}
-}
-
-func (r *androidRenderer) PlatformView() ui.PlatformView {
-	r.mu.Lock()
-	closed := r.closed
-	surf := r.surface
-	r.mu.Unlock()
-	if closed {
 		return nil
 	}
-	return surf
+	return r.surface
 }
 
 func (r *androidRenderer) SetViewportSize(w, h int) {
@@ -214,8 +148,6 @@ func (r *androidRenderer) SetVideoSize(w, h int) {
 	}
 }
 
-func (r *androidRenderer) RequestRedraw() {}
-
 func (r *androidRenderer) FramesRendered() uint64 {
 	return r.frames.Load()
 }
@@ -229,28 +161,15 @@ func (r *androidRenderer) ImageSource() ui.ImageSource {
 }
 
 func (r *androidRenderer) Close() {
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
+	if !r.close() {
 		return
 	}
-	r.closed = true
-	hadSurface := r.surfaceRef != 0
-	r.surfaceRef = 0
-	attach := r.attach
-	r.attach = nil
-	surf := r.surface
-	r.surface = nil
-	r.mu.Unlock()
-
-	if hadSurface {
-		_ = r.client.SetPropertyString("vo", "null")
-		_ = r.client.SetPropertyInt64("wid", 0)
+	if r.attach != nil {
+		_ = r.attach.Close()
+		r.attach = nil
 	}
-	if attach != nil {
-		_ = attach.Close()
-	}
-	if surf != nil {
-		_ = surf.Close()
+	if r.surface != nil {
+		_ = r.surface.Close()
+		r.surface = nil
 	}
 }
