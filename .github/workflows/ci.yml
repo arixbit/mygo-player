@@ -5,8 +5,12 @@ on:
     branches: [main, dev/mobile-libmpv]
   pull_request:
 
+env:
+  MYGO_CLI: github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.13
+
 jobs:
   test-macos:
+    name: macOS
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -24,9 +28,6 @@ jobs:
           bash -n scripts/build-libmpv-android.sh
           bash -n scripts/build-libmpv-windows.sh
           bash -n scripts/build-libmpv-linux.sh
-
-      - name: Verify mobilempv native module glue is up to date
-        run: go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.13 native check ./internal/mobilempv
 
       - name: Vet and build (zero cgo)
         env:
@@ -57,16 +58,6 @@ jobs:
           GOOS=js GOARCH=wasm go vet ./...
           GOOS=js GOARCH=wasm go build ./...
 
-      - name: Verify iOS cross-compilation (Xcode iOS Simulator SDK)
-        run: |
-          SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
-          CC_BIN="$(xcrun --sdk iphonesimulator --find clang)"
-          CGO_ENABLED=1 GOOS=ios GOARCH=arm64 \
-            CC="$CC_BIN" \
-            CGO_CFLAGS="-isysroot $SDK -mios-simulator-version-min=16.0 -arch arm64" \
-            CGO_LDFLAGS="-isysroot $SDK -mios-simulator-version-min=16.0 -arch arm64" \
-            go build . ./internal/mpv ./internal/mobilempv
-
       - name: Verify WASM unsupported runtime behavior
         env:
           CGO_ENABLED: "0"
@@ -75,6 +66,7 @@ jobs:
         run: go test -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run '^TestWASMReportsUnsupported$' .
 
   test-linux:
+    name: Linux
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -103,17 +95,8 @@ jobs:
           MYGO_REQUIRE_LIBMPV: "1"
         run: go test -v ./...
 
-      - name: Verify Android cross-compilation (Android NDK)
-        run: |
-          NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
-          if [[ -z "$NDK" && -n "${ANDROID_HOME:-}" && -d "$ANDROID_HOME/ndk" ]]; then
-            NDK="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
-          fi
-          CC_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
-          CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC="$CC_BIN" \
-            go build . ./internal/mpv ./internal/mobilempv
-
   test-windows:
+    name: Windows (${{ matrix.goarch }})
     strategy:
       fail-fast: false
       matrix:
@@ -158,3 +141,112 @@ jobs:
           CGO_ENABLED: "0"
           MYGO_REQUIRE_LIBMPV: "1"
         run: go test -v ./...
+
+  test-android:
+    name: Android (arm64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Prepare Android toolchain
+        shell: bash
+        run: |
+          NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [[ ! -d "$NDK" ]]; then
+            NDK=$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          fi
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "NDK_BIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=${JAVA_HOME_21_X64:-$JAVA_HOME}" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_PATH"
+          # AGP defaults to CMake 3.22.1 for the JNI bridge.
+          sdkmanager "platforms;android-36" "build-tools;35.0.0" "cmake;3.22.1"
+
+      - name: Verify Android cross-compilation (Android NDK)
+        run: |
+          CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC="$NDK_BIN/aarch64-linux-android26-clang" \
+            go build . ./internal/mpv ./internal/mobilempv
+
+      - name: Build debug APK
+        run: go run "$MYGO_CLI" build -platform android/arm64 -debug ./examples/player
+
+      - name: Verify APK signature, ABI and native libraries
+        shell: bash
+        run: |
+          shopt -s nullglob
+          apks=(examples/player/dist/android/player-*.apk)
+          if [[ ${#apks[@]} -ne 1 ]]; then
+            echo "Expected one player APK, found ${#apks[@]}" >&2
+            exit 1
+          fi
+          apk=${apks[0]}
+          apksigner verify "$apk"
+          zipalign -c -P 16 4 "$apk"
+          aapt2 dump badging "$apk" > "$RUNNER_TEMP/badging"
+          grep "^package: name='com\.mygo\.player'" "$RUNNER_TEMP/badging"
+          grep -Fx application-debuggable "$RUNNER_TEMP/badging"
+          grep -Fx "native-code: 'arm64-v8a'" "$RUNNER_TEMP/badging"
+
+          unzip -q "$apk" 'lib/*' -d "$RUNNER_TEMP/apk"
+          lib="$RUNNER_TEMP/apk/lib/arm64-v8a"
+          for so in libmygoapp.so libmpv_bridge.so libmpv.so; do
+            "$NDK_BIN/llvm-readelf" -h "$lib/$so" | grep -E 'Machine: +AArch64'
+          done
+          "$NDK_BIN/llvm-nm" -D --defined-only -j "$lib/libmygoapp.so" | grep -Fx JNI_OnLoad
+          "$NDK_BIN/llvm-nm" -D --defined-only -j "$lib/libmpv_bridge.so" | grep -F '_MpvBridge_nativeNewSurfaceGlobalRef'
+          # The published libmpv is already stripped. Check the final APK against the Gradle pins.
+          digest=$(sha256sum "$lib/libmpv.so" | cut -d ' ' -f1)
+          grep -F "\"$digest\"" internal/mobilempv/kotlin/build.gradle.kts
+
+  test-ios:
+    name: iOS (arm64 simulator)
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify mobilempv native module glue is up to date
+        run: |
+          go run "$MYGO_CLI" native check ./internal/mobilempv
+          # native check regenerates the bindings before compiling them.
+          changes=$(git status --porcelain -- internal/mobilempv)
+          if [[ -n "$changes" ]]; then
+            echo "$changes"
+            exit 1
+          fi
+
+      - name: Verify iOS cross-compilation (Xcode iOS Simulator SDK)
+        run: |
+          SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          CC_BIN="$(xcrun --sdk iphonesimulator --find clang)"
+          CGO_ENABLED=1 GOOS=ios GOARCH=arm64 \
+            CC="$CC_BIN" \
+            CGO_CFLAGS="-isysroot $SDK -mios-simulator-version-min=16.0 -arch arm64" \
+            CGO_LDFLAGS="-isysroot $SDK -mios-simulator-version-min=16.0 -arch arm64" \
+            go build . ./internal/mpv ./internal/mobilempv
+
+      - name: Build iOS simulator app
+        run: go run "$MYGO_CLI" build -platform ios/simulator ./examples/player
+
+      - name: Verify simulator binaries and libmpv linkage
+        shell: bash
+        run: |
+          app=examples/player/dist/ios-simulator/player.app
+          bridge="$app/Frameworks/Mobilempv.framework/Mobilempv"
+          mpv="$app/Frameworks/Libmpv.framework/Libmpv"
+          codesign --verify --deep --strict "$app"
+          plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist" | grep -Fx com.mygo.player
+          for bin in "$app/player" "$bridge" "$mpv"; do
+            xcrun lipo -verify_arch arm64 "$bin"
+            xcrun vtool -show-build "$bin" | grep -E 'platform +IOSSIMULATOR'
+          done
+          xcrun otool -L "$bridge" | grep -F '@rpath/Libmpv.framework/Libmpv '
+          xcrun nm -gUj "$bridge" | grep -Fx _mygo_mobilempv_init
+          xcrun nm -gUj "$mpv" | grep -Fx _mpv_create
