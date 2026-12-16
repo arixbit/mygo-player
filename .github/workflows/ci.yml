@@ -163,8 +163,13 @@ jobs:
           echo "NDK_BIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
           echo "JAVA_HOME=${JAVA_HOME_21_X64:-$JAVA_HOME}" >> "$GITHUB_ENV"
           echo "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_PATH"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then
+            echo "Missing or non-executable SDK manager: $sdkmanager" >&2
+            exit 1
+          fi
           # AGP defaults to CMake 3.22.1 for the JNI bridge.
-          sdkmanager "platforms;android-36" "build-tools;35.0.0" "cmake;3.22.1"
+          "$sdkmanager" "platforms;android-36" "build-tools;35.0.0" "cmake;3.22.1"
 
       - name: Verify Android cross-compilation (Android NDK)
         run: |
@@ -244,7 +249,7 @@ jobs:
           codesign --verify --deep --strict "$app"
           plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist" | grep -Fx com.mygo.player
           for bin in "$app/player" "$bridge" "$mpv"; do
-            xcrun lipo -verify_arch arm64 "$bin"
+            xcrun lipo "$bin" -verify_arch arm64
             xcrun vtool -show-build "$bin" | grep -E 'platform +IOSSIMULATOR'
           done
           xcrun otool -L "$bridge" | grep -F '@rpath/Libmpv.framework/Libmpv '
