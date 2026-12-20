@@ -6,7 +6,7 @@ on:
   pull_request:
 
 env:
-  MYGO_CLI: github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.13
+  MYGO_CLI: github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.14
 
 jobs:
   test-macos:
