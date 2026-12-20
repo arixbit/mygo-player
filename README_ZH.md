@@ -16,7 +16,7 @@ iOS 的帧共享实现、资源复用、实测数据和兼容性回退见 [iOS �
 
 Go 和 MyGo 版本见 [go.mod](go.mod)。LGPL 2.1+ 预构建 libmpv 支持 macOS、Windows、Linux（amd64/arm64）、iOS（arm64 / 模拟器，默认使用 VideoToolbox 硬解回拷，OpenGL ES 和 Metal 通过 IOSurface 零拷贝共享画面）以及 Android（arm64-v8a / x86_64，MediaCodec + OpenGL ES SurfaceView 零拷贝）。`mygo dev` 和 `mygo build` 在桌面端通过 [internal/desktopmpv/mygo-plugin.json](internal/desktopmpv/mygo-plugin.json) 发现动态库，在移动端通过 `internal/mobilempv` 原生模块自动打包。导入插件的应用也可构建为 `js/wasm`，该平台的 `player.New` 返回 `errors.ErrUnsupported`。
 
-本分支适配 MyGo 1.0.0-beta.13。请在本分支的仓库根目录运行示例。使用 MyGo 0.11.1 的项目可继续使用 [mygo-player v0.8.0](https://github.com/arixbit/mygo-player/tree/v0.8.0)。
+本分支适配 MyGo 1.0.0-beta.14。请在本分支的仓库根目录运行示例。使用 MyGo 0.11.1 的项目可继续使用 [mygo-player v0.8.0](https://github.com/arixbit/mygo-player/tree/v0.8.0)。
 
 ```bash
 CGO_ENABLED=0 go run ./examples/player /path/to/video.mkv
