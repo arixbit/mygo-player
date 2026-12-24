@@ -16,7 +16,7 @@ Sample footage: *Big Buck Bunny* (© 2008 Blender Foundation, CC-BY 3.0).
 
 Use the Go and MyGo versions in [go.mod](go.mod). Prebuilt LGPL-2.1+ libmpv is supported for macOS, Windows, Linux (amd64/arm64), iOS (arm64 / simulator), and Android (arm64-v8a / x86_64). `mygo dev` and `mygo build` discover desktop libraries through [internal/desktopmpv/mygo-plugin.json](internal/desktopmpv/mygo-plugin.json) and bundle mobile libraries via the `internal/mobilempv` native module. On iOS, the default is `VideoToolbox` copy-back decoding. OpenGL ES and Metal share the rendered frame through `IOSurface` without another copy. Android uses `MediaCodec` with a zero-copy OpenGL ES `SurfaceView`. Packages that import this plugin can also build for `js/wasm`, where `player.New` returns `errors.ErrUnsupported`.
 
-This branch targets MyGo 1.0.0-beta.14. Run the example from this checkout. For MyGo 0.11.1, use [mygo-player v0.8.0](https://github.com/arixbit/mygo-player/tree/v0.8.0).
+This branch targets MyGo 1.0.0-beta.15. Run the example from this checkout. For MyGo 0.11.1, use [mygo-player v0.8.0](https://github.com/arixbit/mygo-player/tree/v0.8.0).
 
 ```bash
 CGO_ENABLED=0 go run ./examples/player /path/to/video.mkv
