@@ -232,6 +232,14 @@ func TestControlsHideWhilePlayingAndComeBack(t *testing.T) {
 	if !a.chrome.Peek() || !visible(tt, "Pause") {
 		t.Fatal("moving the pointer should bring the controls back")
 	}
+	tt.Advance(hideChromeAfter + time.Second)
+	if a.chrome.Peek() {
+		t.Fatal("controls should hide again before scrolling")
+	}
+	tt.Wheel(ui.Point{X: 410, Y: 300}, 0, 40, false, 0)
+	if !a.chrome.Peek() || !visible(tt, "Pause") {
+		t.Fatal("scrolling over the picture should bring the controls back")
+	}
 }
 
 func TestSubtitleFontNotice(t *testing.T) {

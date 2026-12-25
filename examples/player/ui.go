@@ -241,8 +241,7 @@ func (a *demoApp) view() {
 					a.poke()
 				}
 			})
-		}).
-		OnScroll(func(ui.ScrollEvent) bool { a.poke(); return false })
+		})
 	root.Children(func() {
 		a.canvas().Style(style.Size(style.Fill))
 		layer := style.Of(style.Position(style.Absolute), style.Size(style.Fill))
@@ -341,6 +340,9 @@ func (a *demoApp) hitLayer() {
 		}
 		return style.CursorDefault
 	})).AccessHidden(true)
+	// OnScroll on the stage would also defer taps on overlay buttons
+	// and replay a pointer move that reveals the controls.
+	hit.OnScroll(func(ui.ScrollEvent) bool { a.poke(); return false })
 	// A popover dismisses before the underlying button sees PointerPress.
 	// Remember the menu during capture so this click only dismisses it.
 	armed := false
