@@ -1,6 +1,7 @@
 package player
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -14,11 +15,13 @@ type androidSurface struct {
 		SetPropertyString(string, string) error
 		SetPropertyInt64(string, int64) error
 	}
-	onFrame func()
+	onFrame       func()
+	onRenderError func(error)
 
 	mu         sync.Mutex
 	closed     bool
 	surfaceRef int64
+	attachErr  error
 	size       string
 	redraw     *time.Timer
 
@@ -34,13 +37,19 @@ func (r *androidSurface) OnAvailable(surfaceRef int64, width, height int) {
 		return
 	}
 	r.surfaceRef = surfaceRef
-	r.resizeLocked(width, height)
-	_ = r.client.SetPropertyInt64("wid", surfaceRef)
-	_ = r.client.SetPropertyString("vo", "gpu")
-	r.frames.Add(1)
+	sizeErr := r.resizeLocked(width, height)
+	r.attachErr = r.client.SetPropertyInt64("wid", surfaceRef)
+	if r.attachErr == nil {
+		r.attachErr = r.client.SetPropertyString("vo", "gpu")
+	}
+	r.reportLocked(sizeErr)
+	attached := r.attachErr == nil
+	if attached {
+		r.frames.Add(1)
+	}
 	r.mu.Unlock()
 
-	if r.onFrame != nil {
+	if attached && r.onFrame != nil {
 		r.onFrame()
 	}
 }
@@ -49,20 +58,35 @@ func (r *androidSurface) OnSizeChanged(width, height int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.closed && r.surfaceRef != 0 {
-		r.resizeLocked(width, height)
+		r.reportLocked(r.resizeLocked(width, height))
 	}
 }
 
-func (r *androidSurface) resizeLocked(width, height int) {
+func (r *androidSurface) reportLocked(err error) {
+	if r.onRenderError == nil {
+		return
+	}
+	// A successful delayed resize cannot repair a failed wid/vo attachment.
+	if r.attachErr != nil {
+		err = r.attachErr
+	}
+	if err != nil {
+		err = fmt.Errorf("player: Android SurfaceView: %w", err)
+	}
+	r.onRenderError(err)
+}
+
+func (r *androidSurface) resizeLocked(width, height int) error {
 	r.cancelLocked()
 	r.frameW.Store(int32(width))
 	r.frameH.Store(int32(height))
 	if width <= 0 || height <= 0 {
-		return
+		return nil
 	}
 	r.size = fmt.Sprintf("%dx%d", width, height)
-	_ = r.client.SetPropertyString("android-surface-size", r.size)
+	err := r.client.SetPropertyString("android-surface-size", r.size)
 	r.scheduleLocked(false)
+	return err
 }
 
 func (r *androidSurface) RequestRedraw() {
@@ -85,11 +109,12 @@ func (r *androidSurface) scheduleLocked(rearm bool) {
 			return
 		}
 		r.redraw = nil
+		var err error
 		if rearm {
 			// mpv may ignore another 0x0 after the previous refresh.
-			_ = r.client.SetPropertyString("android-surface-size", r.size)
+			err = r.client.SetPropertyString("android-surface-size", r.size)
 		}
-		_ = r.client.SetPropertyString("android-surface-size", "0x0")
+		r.reportLocked(errors.Join(err, r.client.SetPropertyString("android-surface-size", "0x0")))
 	})
 	r.redraw = timer
 }
@@ -113,8 +138,8 @@ func (r *androidSurface) detachLocked() {
 	r.cancelLocked()
 	if r.surfaceRef != 0 {
 		r.surfaceRef = 0
-		_ = r.client.SetPropertyString("vo", "null")
-		_ = r.client.SetPropertyInt64("wid", 0)
+		r.attachErr = errors.Join(r.client.SetPropertyString("vo", "null"), r.client.SetPropertyInt64("wid", 0))
+		r.reportLocked(nil)
 	}
 }
 

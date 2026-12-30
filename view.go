@@ -19,9 +19,8 @@ import (
 // newest View does not transfer control back to an older one.
 //
 // Size the returned element with View(p).Style(s.Size(s.Fill)). On image-backed
-// platforms the painter's live scale keeps video and libass subtitles sharp
-// across HiDPI/Retina and multi-monitor setups. libmpv letterboxes within
-// that physical viewport. Use p.SetPanscan(1) for crop-to-fill.
+// platforms the compositor fits the rendered image and subtitles to the view.
+// Use p.SetPanscan(1) for crop-to-fill.
 func View(p *Player) ui.Element {
 	black := s.Background(s.RGB(0, 0, 0))
 	if p == nil {
@@ -61,7 +60,8 @@ func View(p *Player) ui.Element {
 		// Sample in Draw on the UI thread, even when the bitmap or texture
 		// pointer stays the same. RepaintNext repeats this same sampling path.
 		pt.Image(source(), r, ui.Contain)
-		if paced != nil && p.loadSnap().State == StatePlaying && paced.needsWindowFrame() {
+		snap := p.loadSnap()
+		if paced != nil && snap.State == StatePlaying && paced.needsWindowFrame() {
 			pt.RepaintNext()
 		}
 		scale := float64(pt.Scale())
@@ -70,6 +70,7 @@ func View(p *Player) ui.Element {
 		}
 		pw := int(math.Round(float64(r.W) * scale))
 		ph := int(math.Round(float64(r.H) * scale))
+		pw, ph = p.viewRenderSize(pw, ph, &snap)
 		// Round to even dimensions to keep video/GPU scaling clean.
 		pw &^= 1
 		ph &^= 1
@@ -78,6 +79,29 @@ func View(p *Player) ui.Element {
 		}
 	})
 	return el
+}
+
+// On a tall phone, capping a letterboxed landscape frame by its longest
+// side would spend most of the resolution on black bars. Let ui.Contain
+// add those bars outside the texture. Panscan needs the full viewport shape.
+func (p *Player) viewRenderSize(w, h int, snap *Snapshot) (int, int) {
+	vw, vh := snap.VideoWidth, snap.VideoHeight
+	if min(w, h, vw, vh) < 2 || snap.Panscan != 0 || max(w, h) <= max(vw, vh) {
+		return w, h
+	}
+	if sw, ok := p.renderer.(*swRenderer); ok {
+		sw.sizeMu.Lock()
+		explicit := sw.maxSWDim != 0
+		sw.sizeMu.Unlock()
+		if explicit {
+			return w, h
+		}
+	}
+	if p.videoAxesSwapped.Load() {
+		vw, vh = vh, vw
+	}
+	scale := min(1, float64(w)/float64(vw), float64(h)/float64(vh))
+	return max(2, int(math.Round(float64(vw)*scale))), max(2, int(math.Round(float64(vh)*scale)))
 }
 
 // Coalesce worker notifications until the UI can take the newest frame.

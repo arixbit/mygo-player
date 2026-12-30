@@ -15,7 +15,7 @@ import (
 
 func TestPixelKernelsBitExactAgainstScalar(t *testing.T) {
 	// Test small sizes (scalar tail, 16B, 64B boundaries) and large sizes (>256KiB parallel path).
-	pixelCounts := []int{0, 1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1000, 100_000}
+	pixelCounts := []int{0, 1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1000, 100_000, 262_147}
 	for _, nPix := range pixelCounts {
 		nBytes := nPix * 4
 		for _, unalign := range []int{0, 1, 2, 3} {

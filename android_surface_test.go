@@ -1,12 +1,46 @@
 package player
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+type failingSurface struct {
+	androidSurfaceLog
+	err error
+}
+
+func (s *failingSurface) SetPropertyString(name, value string) error {
+	if name == "vo" && value == "gpu" {
+		return s.err
+	}
+	return s.androidSurfaceLog.SetPropertyString(name, value)
+}
+
+func TestAndroidSurfaceFailureAndRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &Player{snap: Snapshot{State: StatePlaying}}
+		c := &failingSurface{err: errors.New("video output failed")}
+		r := androidSurface{client: c, onRenderError: p.reportRenderError}
+		defer r.close()
+		r.OnAvailable(1, 1280, 720)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		s := p.Snapshot()
+		if !errors.Is(s.RenderErr, c.err) || r.frames.Load() != 0 || s.State != StatePlaying || s.Err != nil {
+			t.Fatalf("failed attachment after resize: %v, frames=%d, state=%v", s.RenderErr, r.frames.Load(), s.State)
+		}
+		c.err = nil
+		r.OnAvailable(2, 1280, 720)
+		if p.Snapshot().RenderErr != nil || r.frames.Load() != 1 {
+			t.Fatal("successful new attachment did not restore rendering")
+		}
+	})
+}
 
 type androidSurfaceLog []string
 

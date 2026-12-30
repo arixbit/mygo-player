@@ -342,10 +342,12 @@ func (r *iosRenderer) MarkSurfaceDirty() {
 	r.deliveryMu.Unlock()
 }
 
-func (r *iosRenderer) SetViewportSize(w, h int) {
-	if r.renderWorker.setSize(&r.viewport, w, h) {
+func (r *iosRenderer) SetViewportSize(w, h int) bool {
+	changed := r.renderWorker.SetViewportSize(w, h)
+	if changed {
 		r.MarkSurfaceDirty()
 	}
+	return changed
 }
 
 func (r *iosRenderer) SetVideoSize(w, h int) {
@@ -489,12 +491,12 @@ func (r *iosRenderer) ReadLastSurfaceRGBA() (*image.RGBA, bool) {
 	return &image.RGBA{Pix: pix, Stride: rowBytes, Rect: image.Rect(0, 0, w, h)}, true
 }
 
-func newRenderer(client *mpv.Client, _ func()) (*native.Texture, frameRenderer, error) {
+func newRenderer(client *mpv.Client, _ func(), onRenderError func(error)) (*native.Texture, frameRenderer, error) {
 	if err := initIOSGL(); err != nil {
 		return nil, nil, fmt.Errorf("player: iOS OpenGLES/IOSurface init failed: %w", err)
 	}
 	tex := native.NewTexture()
-	r := &iosRenderer{client: client, tex: tex}
+	r := &iosRenderer{client: client, tex: tex, renderWorker: renderWorker{onRenderError: onRenderError}}
 	r.viewImage = newSampledTexture(r, tex, tex.Frame)
 	if err := r.start(false, r.run); err != nil {
 		return nil, nil, err
@@ -601,18 +603,18 @@ func (r *iosRenderer) run(ready chan<- error) {
 		{Type: mpv.RenderParamInvalid},
 	}
 
-	r.renderFrames(rctx, func(w, h int, _ bool) bool {
+	r.renderFrames(rctx, func(w, h int, _ bool) (bool, error) {
 		r.renderMu.Lock()
 		defer r.renderMu.Unlock()
 		if r.suspended.Load() {
-			return false
+			return false, nil
 		}
 
 		gen := r.dirtyGen.Load()
 
 		slot, err := pool.acquire(w, h, time.Now())
 		if err != nil {
-			return false
+			return false, err
 		}
 
 		if slot == nil {
@@ -624,14 +626,14 @@ func (r *iosRenderer) run(ready chan<- error) {
 			} else {
 				retry.Reset(4 * time.Millisecond)
 			}
-			return false
+			return false, nil
 		}
 		binding := iosgl.Binding{FBO: slot.fbo}
 		if slot.fbo == 0 {
 			var rc int32
 			binding, rc = texCache.BindSurface(slot.surface, w, h)
 			if rc != 0 {
-				return false
+				return false, fmt.Errorf("iOS bind IOSurface failed (%d)", rc)
 			}
 		}
 
@@ -649,20 +651,20 @@ func (r *iosRenderer) run(ready chan<- error) {
 			texCache.UnbindSurface(binding)
 		}
 		if err != nil {
-			return false
+			return false, fmt.Errorf("iOS OpenGL ES: %w", err)
 		}
 
 		r.deliveryMu.Lock()
 		defer r.deliveryMu.Unlock()
 		if r.suspended.Load() || r.dirtyGen.Load() != gen || r.targetSize() != (renderSize{w, h}) {
 			r.renderWorker.RequestRedraw()
-			return true // mpv consumed the render, even though the timeline changed
+			return true, nil // mpv consumed the render, even though the timeline changed
 		}
 		r.setLastSurface(slot.surface, w, h)
 		const frameKind = mpv.RenderFramePresent | mpv.RenderFrameRedraw | mpv.RenderFrameRepeat
 		r.submitSurface(slot.surface, target, ok && flags&frameKind == mpv.RenderFramePresent)
 		r.renderedGen.Store(gen)
-		return true
+		return true, nil
 	}, nil)
 }
 

@@ -66,10 +66,11 @@ type demoApp struct {
 	canvas func() ui.Element
 	cmds   *commandQueue // nil runs commands at once (tests)
 
-	target  string // what is open (path or URL), "" when nothing is
-	opening bool   // target's Open is queued or running
-	openGen int    // counts opens, so a finished one only speaks for itself
-	recent  string // local file to add to Open Recent once it plays
+	target   string // what is open (path or URL), "" when nothing is
+	accepted string // last target libmpv accepted, even when more opens are queued
+	opening  bool   // target's Open is queued or running
+	openGen  int    // counts opens, so a finished one only speaks for itself
+	recent   string // local file to add to Open Recent once it plays
 
 	lastActivity     time.Time // last pointer movement or key press
 	feed             stateFeed
@@ -283,15 +284,19 @@ func (a *demoApp) open(target string, subs []string) {
 	a.scrubbing, a.holdUntil, a.volHoldUntil, a.subHoldUntil = false, time.Time{}, time.Time{}, time.Time{}
 	a.lastSubID = 0
 	a.lastActivity = a.now()
-	a.recent = ""
-	if isLocalFile(target) && a.win != nil {
-		a.recent = target // recorded once it plays: a file that fails is no recent document
-	}
 	name := mediaName("", target)
 	a.run("", func() error {
 		err := a.p.Open(target, player.OpenOptions{Subtitles: subs})
 		a.post(func() {
+			if err == nil {
+				a.accepted = target
+				a.recent = ""
+				if isLocalFile(target) && a.win != nil {
+					a.recent = target // recorded only once playback starts
+				}
+			}
 			if a.openGen == gen {
+				a.target = a.accepted
 				a.opening = false
 			}
 		})

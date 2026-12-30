@@ -111,13 +111,13 @@ type androidRenderer struct {
 	attach  io.Closer
 }
 
-func newRenderer(client *mpv.Client, onFrame func()) (*native.Texture, frameRenderer, error) {
+func newRenderer(client *mpv.Client, onFrame func(), onRenderError func(error)) (*native.Texture, frameRenderer, error) {
 	surf, err := mobilempv.NewSurface()
 	if err != nil {
 		return nil, nil, fmt.Errorf("player: create Android video surface: %w", err)
 	}
 	r := &androidRenderer{
-		androidSurface: androidSurface{client: client, onFrame: onFrame},
+		androidSurface: androidSurface{client: client, onFrame: onFrame, onRenderError: onRenderError},
 		surface:        surf,
 	}
 	r.attach = surf.Attach(r)
@@ -133,12 +133,14 @@ func (r *androidRenderer) PlatformView() ui.PlatformView {
 	return r.surface
 }
 
-func (r *androidRenderer) SetViewportSize(w, h int) {
+func (r *androidRenderer) SetViewportSize(w, h int) bool {
 	// Android SurfaceView sizes the Surface directly from layout.
 	if w > 0 && h > 0 && r.frameW.Load() == 0 {
 		r.frameW.Store(int32(w))
 		r.frameH.Store(int32(h))
+		return true
 	}
+	return false
 }
 
 func (r *androidRenderer) SetVideoSize(w, h int) {

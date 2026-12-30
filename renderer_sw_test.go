@@ -240,26 +240,57 @@ func TestSWColorSpaceAndRenderSizeCap(t *testing.T) {
 		t.Fatalf("explicit color space = (%v, %v), want (BT2020, true)", m, full)
 	}
 
-	// Auto SW cap scales 4K HiDPI viewport down to 1080p for 720p video while
-	// preserving aspect ratio, keeps native 4K for 4K video, and respects explicit
-	// or uncapped overrides.
+	// Automatic sizing uses the source once known. An explicit cap can still
+	// request a larger buffer, for example for high-resolution subtitles.
 	sizeCases := []struct {
 		name        string
 		target, vid renderSize
 		maxDim      int
 		want        renderSize
 	}{
-		{"small viewport untouched", renderSize{640, 480}, renderSize{320, 240}, 0, renderSize{640, 480}},
-		{"720p on 4K capped to 1080p", renderSize{3840, 2160}, renderSize{1280, 720}, 0, renderSize{1920, 1080}},
+		{"small viewport untouched", renderSize{320, 240}, renderSize{640, 480}, 0, renderSize{320, 240}},
+		{"SD on 4K", renderSize{3840, 2160}, renderSize{640, 360}, 0, renderSize{640, 360}},
+		{"720p on 4K", renderSize{3840, 2160}, renderSize{1280, 720}, 0, renderSize{1280, 720}},
+		{"unknown source", renderSize{3840, 2160}, renderSize{}, 0, renderSize{1920, 1080}},
+		{"explicit upscale", renderSize{3840, 2160}, renderSize{640, 360}, 1920, renderSize{1920, 1080}},
 		{"4K video keeps 4K", renderSize{3840, 2160}, renderSize{3840, 2160}, 0, renderSize{3840, 2160}},
 		{"4K video explicit 1080p cap", renderSize{3840, 2160}, renderSize{3840, 2160}, 1920, renderSize{1920, 1080}},
 		{"uncapped (-1) keeps 4K for 720p", renderSize{3840, 2160}, renderSize{1280, 720}, -1, renderSize{3840, 2160}},
-		{"square HiDPI preserves 1:1", renderSize{2400, 2400}, renderSize{1280, 720}, 0, renderSize{1920, 1920}},
+		{"square HiDPI preserves 1:1", renderSize{2400, 2400}, renderSize{1280, 720}, 0, renderSize{1280, 1280}},
 	}
 	for _, tc := range sizeCases {
-		got := capSWRenderSize(tc.target, tc.vid, tc.maxDim)
+		got := capRenderSize(tc.target, tc.vid, tc.maxDim, true)
 		if got != tc.want {
-			t.Errorf("%s: capSWRenderSize(%+v, %+v, %d) = %+v, want %+v", tc.name, tc.target, tc.vid, tc.maxDim, got, tc.want)
+			t.Errorf("%s: capRenderSize(%+v, %+v, %d) = %+v, want %+v", tc.name, tc.target, tc.vid, tc.maxDim, got, tc.want)
+		}
+	}
+}
+
+func TestRenderWorkerSourceSize(t *testing.T) {
+	for _, software := range []bool{false, true} {
+		r := &renderWorker{software: software}
+		r.SetViewportSize(5120, 2880)
+		r.SetVideoSize(1280, 720)
+		if got := r.targetSize(); got != (renderSize{1280, 720}) {
+			t.Errorf("software=%v: 720p on 5K = %v", software, got)
+		}
+		r.SetViewportSize(10240, 5760)
+		if got := r.targetSize(); got != (renderSize{1280, 720}) {
+			t.Errorf("software=%v: aspect changed at the safety limit: %v", software, got)
+		}
+		r.SetViewportSize(5120, 2880)
+		r.SetVideoSize(3840, 2160)
+		if got := r.targetSize(); got != (renderSize{3840, 2160}) {
+			t.Errorf("software=%v: 4K on 5K = %v", software, got)
+		}
+		r.SetViewportSize(0, 0)
+		if got := r.targetSize(); got != (renderSize{3840, 2160}) {
+			t.Errorf("software=%v: native size = %v", software, got)
+		}
+		r.SetViewportSize(2160, 3840)
+		r.SetVideoSize(540, 960)
+		if got := r.targetSize(); got != (renderSize{540, 960}) {
+			t.Errorf("software=%v: portrait = %v", software, got)
 		}
 	}
 }
@@ -356,7 +387,7 @@ func TestIntegrationSWRendererRealLibmpv(t *testing.T) {
 		r, err := newSWRenderer(client, func() {
 			frameNotifies.Add(1)
 			p.notifyFrame()
-		})
+		}, p.reportRenderError)
 		if err != nil {
 			stopEvents()
 			client.TerminateDestroy()

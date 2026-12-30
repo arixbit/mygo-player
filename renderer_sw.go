@@ -182,8 +182,9 @@ func (r *swRenderer) resolveColorSpace(w, h int) (ui.YUVMatrix, bool) {
 	return defaultYUVMatrix(w, h), full
 }
 
-func newSWRenderer(client *mpv.Client, onFrame func()) (*swRenderer, error) {
+func newSWRenderer(client *mpv.Client, onFrame func(), onRenderError func(error)) (*swRenderer, error) {
 	r := &swRenderer{
+		renderWorker: renderWorker{onRenderError: onRenderError},
 		client:       client,
 		onFrame:      onFrame,
 		displayedIdx: -1,
@@ -287,7 +288,7 @@ func (r *swRenderer) run(ready chan<- error) {
 	rctx.SetUpdateCallback(r.signalWake)
 	ready <- nil
 
-	r.renderFrames(rctx, func(w, h int, blockTarget bool) bool {
+	r.renderFrames(rctx, func(w, h int, blockTarget bool) (bool, error) {
 		writeIdx := r.acquireWriteIndex()
 		buf := &r.bufs[writeIdx]
 
@@ -307,10 +308,10 @@ func (r *swRenderer) run(ready chan<- error) {
 		}
 
 		if renderErr != nil {
-			return false
+			return false, fmt.Errorf("software %s: %w", pixelFmt, renderErr)
 		}
 		r.publishWriteIndex(writeIdx, w, h)
-		return true
+		return true, nil
 	}, r.onFrame)
 }
 

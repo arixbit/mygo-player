@@ -341,6 +341,28 @@ func (c *Client) TryGetPropertyFloat64(name string) (float64, bool) {
 	return v, true
 }
 
+// WithPropertyRollback restores the named properties if apply fails. Keep the
+// original native nodes intact: stringifying lists loses embedded separators.
+// The caller serializes mutations and keeps the client alive until return.
+func (c *Client) WithPropertyRollback(names []string, apply func() error) error {
+	saved := make([]Node, len(names))
+	for i, name := range names {
+		if err := c.getProperty(name, FormatNode, unsafe.Pointer(&saved[i])); err != nil {
+			return err
+		}
+		defer callFreeNodeContents(&saved[i])
+	}
+	err := apply()
+	if err != nil {
+		for i, name := range names {
+			if restore := c.setProperty(name, FormatNode, unsafe.Pointer(&saved[i])); restore != nil {
+				err = errors.Join(err, restore)
+			}
+		}
+	}
+	return err
+}
+
 // GetPropertyNode reads a structured property (such as track-list) and decodes
 // it into native Go values (nil, bool, int64, float64, string, []any,
 // map[string]any, []byte).

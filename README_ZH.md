@@ -30,9 +30,15 @@ CGO_ENABLED=0 go run ./examples/player /path/to/video.mkv
 
 `player.View` 参与 MyGo 场景图合成，可用 MyGo 布局将控制栏、弹幕和其他界面元素叠在画面上。[API 参考](https://pkg.go.dev/github.com/arixbit/mygo-player)涵盖选轨、音画与字幕微调、章节、硬解、缓冲寻帧、截图和播放统计。
 
+`Open` 异步加载媒体。直接返回错误时，原媒体继续保持原来的播放状态。返回 `nil` 表示 libmpv 已接受替换请求，旧片可能在新片加载完成前停止。加载或播放失败时，检查 `OnEndFile(err)` 的非空错误，或在 `OnStateChange` 中读取 `StateError` 下的 `Snapshot.Err`。停止和切换媒体也可能触发 `OnEndFile(nil)`。
+
+有声音却没画面时，在状态变化后检查 `Snapshot.RenderErr`。它保留连续渲染失败中的第一个错误，输出恢复后自动清空，不影响播放状态。示例播放器会在画面上显示原因。开启错误级别日志后，`OnLog` 也会收到前缀为 `render` 的诊断信息。
+
+macOS、iOS、Windows 和 Linux 默认将缓冲区长边限制在视频长边以内，片源尺寸未知时暂用 1920 像素。视图较大时，合成器负责缩放画面和字幕，并补齐黑边。开启裁切铺满后，libmpv 保留视口比例进行裁切。`FrameSize()` 返回合成前的实际渲染尺寸。Windows 和 Linux 可用正数 `MaxSWRenderDim` 指定长边上限，兼顾字幕清晰度和开销。负数关闭自动限制，仍保留 7680 像素的安全上限。Android 沿用原生 SurfaceView 尺寸。
+
 Windows 默认使用 `auto-copy`。播放可定位的本地 4K60 H.264 文件时，如果 D3D11 回读路径持续掉帧，播放器会为当前文件切换一次软解。切换时可能短暂停顿，CPU 占用也可能增加。下次 `Open` 会重新尝试硬解。显式设置 `Options.HWDec`（包括 `player.HWDecAutoCopy`）可关闭自动回退。
 
-播放鉴权流时随每次 `Open` 传入请求头。下次调用会重置单次请求头，播放器的默认请求头继续生效。
+播放鉴权流时随每次 `Open` 传入请求头。下一次请求被接受后会重置单次请求头，播放器的默认请求头继续生效。
 
 ```go
 err := p.Open("https://media.example.com/episode.mkv", player.OpenOptions{
@@ -65,6 +71,8 @@ err := p.Open("https://media.example.com/movie.mp4", player.OpenOptions{
 在 Android 上，播放器通过本地回环服务获取 HTTP 和 HTTPS 媒体、HLS 播放列表和分片，以及外部字幕。Go 使用 Android 系统根证书验证上游 HTTPS，优先读取 Conscrypt 的 APEX 证书目录。这条网络路径直接使用套接字，应用 Network Security Configuration 中的自定义信任根、证书固定和明文访问策略不会自动生效。
 
 ## 使用自己的 libmpv
+
+`player.Load()` 和 `player.New()` 会检查 libmpv 客户端 API 是否为 2.x，以及所需符号是否齐全。API 不兼容时错误中会列出实际版本。加载失败后可以修正路径再试。客户端 API 版本与 mpv 的发行版本号分开计算。
 
 桌面端可将 `MYGO_NATIVE_MPV` 设为动态库的绝对路径；移动端本地调试可分别设置 `MYGO_NATIVE_MPV_IOS_XCFRAMEWORK`（本地 `.xcframework` 路径）或 `MYGO_NATIVE_MPV_ANDROID_DIR`（含 `<abi>/libmpv.so` 的目录）。各平台的构建脚本见[macOS](scripts/build-libmpv-macos.sh)、[iOS](scripts/build-libmpv-ios.sh)、[Android](scripts/build-libmpv-android.sh)、[Windows](scripts/build-libmpv-windows.sh)、[Linux](scripts/build-libmpv-linux.sh)。
 

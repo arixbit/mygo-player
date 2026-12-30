@@ -489,16 +489,34 @@ func TestHTTPSBridgePlayerNetworkPlayback(t *testing.T) {
 	if title := p.Snapshot().MediaTitle; strings.Contains(title, p.httpsBridge.addr) {
 		t.Fatalf("media title contains the bridge URL: %q", title)
 	}
+	// Registering the last subtitle fails after the replacement media has
+	// already been registered. The previous session must remain usable.
+	subs := make([]string, maxBridgeEntries)
+	for i := range subs {
+		subs[i] = fmt.Sprintf("%s/sub-%d.srt", origin.URL, i)
+	}
 	for _, tc := range []struct {
 		name, media string
 		opts        OpenOptions
 	}{
 		{"invalid media URL", "https://", OpenOptions{}},
 		{"invalid subtitle URL", redirect.URL + "/movie.mkv", OpenOptions{Subtitles: []string{"https://"}}},
+		{"registration failure", origin.URL + "/movie.mkv", OpenOptions{
+			Subtitles: subs, Paused: true, UserAgent: "new-agent", Headers: map[string]string{"X-Media-Test": "new"},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := p.Open(tc.media, tc.opts); err == nil {
-				t.Fatal("Open accepted an incomplete network URL")
+				t.Fatal("Open accepted an invalid request")
+			}
+			if p.activeHeaders["X-Media-Test"] != "open" || p.lastTarget != mpvPath {
+				t.Error("failed Open replaced the current media or headers")
+			}
+			if paused, err := p.client.GetPropertyFlag("pause"); err != nil || paused {
+				t.Errorf("failed Open affected playback: pause=%v err=%v", paused, err)
+			}
+			if ua, err := p.GetPropertyString("user-agent"); err != nil || ua == "new-agent" {
+				t.Error("failed Open changed the native user agent")
 			}
 			req, err := http.NewRequest(http.MethodGet, mpvPath, nil)
 			if err != nil {

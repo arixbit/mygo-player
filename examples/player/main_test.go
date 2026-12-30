@@ -30,6 +30,7 @@ type fakePlayer struct {
 	exactSeeks []time.Duration
 	subPos     int
 	openErr    error
+	rejectErr  error
 	addErr     error
 	nAudio     int
 	downloads  int
@@ -52,6 +53,9 @@ func (f *fakePlayer) Open(target string, opts ...player.OpenOptions) error {
 		subs = opts[0].Subtitles
 	}
 	f.openSubs = append(f.openSubs, subs)
+	if f.rejectErr != nil {
+		return f.rejectErr
+	}
 	if f.openErr != nil {
 		f.snap.State, f.snap.Err = player.StateError, f.openErr
 		return nil // libmpv reports load failures asynchronously
@@ -451,6 +455,13 @@ func TestErrorsDoNotBlock(t *testing.T) {
 		t.Error("the toast should go away on its own")
 	}
 
+	f.rejectErr = errors.New("invalid URL")
+	a.open("/movies/rejected.mkv", nil)
+	tt.Frame()
+	if a.target != "/movies/movie.mkv" || !visible(tt, "Pause") {
+		t.Fatal("rejected Open replaced the playing video")
+	}
+	f.rejectErr = nil
 	f.openErr = errors.New("loading failed")
 	a.open("/movies/bad.mkv", nil)
 	tt.Frame()
@@ -459,6 +470,25 @@ func TestErrorsDoNotBlock(t *testing.T) {
 		t.Errorf("a failed file should explain itself and offer a way on: %q", tt.Texts())
 	}
 	snapshot(t, tt, "error")
+}
+
+func TestRenderFailureAndRecovery(t *testing.T) {
+	a, f, tt := newTestApp(t, 960, 600)
+	a.open("/movies/movie.mkv", nil)
+	f.snap.RenderErr = errors.New("player: render failed")
+	a.feed.changed()
+	tt.Frame()
+	tt.Advance(time.Second)
+	if !tt.HasText("Can’t Display Video") || !tt.HasText("Render failed.") || !visible(tt, "Pause") {
+		t.Fatalf("missing render error or controls: %q", tt.Texts())
+	}
+	f.snap.RenderErr = nil
+	a.feed.changed()
+	tt.Frame()
+	tt.Advance(time.Second)
+	if tt.HasText("Can’t Display Video") || !a.state.Peek().picture {
+		t.Fatal("render error still shown after recovery")
+	}
 }
 
 func TestSeekBarHoldsWhereItWasLetGo(t *testing.T) {

@@ -172,6 +172,9 @@ func Load() error {
 		}
 		resolve = r
 	}
+	if err := checkClientABI(bound.ClientAPIVersion()); err != nil {
+		return err
+	}
 	postLoadPlatform(resolve)
 	// Publish symbols only after a complete, successful bind so a failed
 	// attempt can never leave fns partially populated.
@@ -179,6 +182,15 @@ func Load() error {
 	syms = boundSyms
 	loadedPath = path
 	loaded = true
+	return nil
+}
+
+// Our OpenGLInitParams uses the two-pointer layout introduced in client API 2.
+// Check before publishing any symbols, so callers can fix the path and retry.
+func checkClientABI(version uint64) error {
+	if major := version >> 16; major != 2 {
+		return fmt.Errorf("mpv: incompatible libmpv client API %d.%d, need 2.x", major, version&0xffff)
+	}
 	return nil
 }
 

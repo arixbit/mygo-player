@@ -14,8 +14,8 @@ func LibraryPath() (string, error) {
 	return mpv.LibraryPath()
 }
 
-// Load loads libmpv and binds all symbols once. New calls Load automatically;
-// call Load earlier to verify libmpv availability at startup.
+// Load checks for libmpv client API 2.x and binds the required symbols.
+// New calls Load automatically. A failed load can be retried.
 func Load() error {
 	return mpv.Load()
 }

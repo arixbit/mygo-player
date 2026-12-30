@@ -72,12 +72,13 @@ type httpsBridge struct {
 	isLoading   func() bool
 	childCipher cipher.AEAD
 
-	mu      sync.RWMutex
-	closed  bool
-	session context.Context
-	cancel  context.CancelFunc
-	nextID  uint64
-	entries map[string]*bridgeEntry
+	mu       sync.RWMutex
+	closed   bool
+	session  context.Context
+	cancel   context.CancelFunc
+	nextID   uint64
+	entries  map[string]*bridgeEntry
+	previous map[string]*bridgeEntry // still playable while Open prepares a replacement
 }
 
 func newHTTPSBridge(transport *http.Transport) (*httpsBridge, error) {
@@ -179,14 +180,41 @@ func (b *httpsBridge) ResetSession() {
 	b.session, b.cancel = context.WithCancel(context.Background())
 }
 
+// beginOpen stages a new registration set without revoking existing URLs.
+// Both sets must be readable: mpv may request the new URL before loadfile
+// returns. Player.cmdMu serializes this with other opens, resets and Close.
+func (b *httpsBridge) beginOpen() func(bool) {
+	b.mu.Lock()
+	oldSession, oldCancel := b.session, b.cancel
+	b.previous = b.entries
+	b.entries = make(map[string]*bridgeEntry)
+	b.session, b.cancel = context.WithCancel(context.Background())
+	b.mu.Unlock()
+	return func(accepted bool) {
+		b.mu.Lock()
+		if accepted {
+			oldCancel()
+		} else {
+			b.cancel()
+			b.session, b.cancel, b.entries = oldSession, oldCancel, b.previous
+		}
+		b.previous = nil
+		b.mu.Unlock()
+	}
+}
+
 // A nil URL denotes an input handled directly by libmpv.
 func parseBridgeTarget(target string) (*url.URL, error) {
+	if strings.IndexByte(target, 0) >= 0 {
+		return nil, errors.New("player: media or subtitle target contains a NUL byte")
+	}
 	if !isHTTPURL(target) {
 		return nil, nil
 	}
 	u, err := url.Parse(strings.TrimSpace(target))
 	if err != nil {
-		return nil, err
+		// url.Error includes the original URL, which may contain credentials.
+		return nil, errors.New("player: invalid HTTP media or subtitle URL")
 	}
 	if u.Hostname() == "" {
 		return nil, errors.New("player: missing HTTP media host")
@@ -280,6 +308,9 @@ func (b *httpsBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id, tail, ok := strings.Cut(rest, "/")
 	b.mu.RLock()
 	entry := b.entries[id]
+	if entry == nil {
+		entry = b.previous[id]
+	}
 	b.mu.RUnlock()
 	if !ok || entry == nil {
 		http.NotFound(w, r)

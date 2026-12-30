@@ -65,8 +65,8 @@ const (
 	ScreenshotSubtitles ScreenshotMode = "subtitles"
 	// ScreenshotVideo captures the raw video frame without subtitles or OSD.
 	ScreenshotVideo ScreenshotMode = "video"
-	// ScreenshotWindow captures the rendered viewport output including scaling,
-	// letterboxing, and subtitles.
+	// ScreenshotWindow captures libmpv's rendered frame, including scaling,
+	// letterboxing and subtitles, before View adds any outer black bars.
 	ScreenshotWindow ScreenshotMode = "window"
 )
 
@@ -222,10 +222,9 @@ type Options struct {
 	// URLs so brief network drops recover seamlessly. Defaults to true when nil.
 	NetworkReconnect *bool
 	// MaxSWRenderDim caps the longest rendered dimension (in pixels) for the
-	// software render path (Windows/Linux) while preserving exact viewport
-	// aspect ratio. 0 (default) applies an automatic cap of
-	// max(video longest side, 1920) to avoid wasting CPU upscaling SD/HD video
-	// onto 4K/HiDPI displays; >0 sets an explicit pixel cap; <0 disables capping.
+	// software render path (Windows/Linux). 0 (default) uses the video's
+	// longest side (1920 until known). Positive values set an explicit cap.
+	// Negative values disable the cap. The 7680 safety limit always applies.
 	MaxSWRenderDim int
 	// PreventSleep uses mygo.Power.KeepAwake while playback is active (keeping
 	// the display awake for video, or the system awake for audio-only media)
@@ -250,10 +249,10 @@ type Options struct {
 	// ExtraOptions sets arbitrary libmpv options before mpv_initialize.
 	// On iOS, setting "vf" replaces the default P010 color correction.
 	ExtraOptions map[string]string
-	// OnLog receives libmpv log lines and iOS subtitle font diagnostics when LogLevel is set.
+	// OnLog receives libmpv, rendering and iOS subtitle font diagnostics when LogLevel is set.
 	// Runs on the player's background event goroutine.
 	OnLog func(level, prefix, text string)
-	// OnStateChange is invoked when playback state, tracks, or metadata change.
+	// OnStateChange is invoked when playback state, tracks, metadata or RenderErr change.
 	// Position-only updates are throttled to about one call per 100ms (the
 	// Snapshot itself keeps full precision); state changes and seeks notify
 	// immediately. Usually runs on the player's background event goroutine
@@ -318,7 +317,11 @@ type Snapshot struct {
 	Chapters            []Chapter
 	CacheDuration       time.Duration
 	CachedRanges        []CacheRange
-	Err                 error
+	// Err reports a media load or playback failure in StateError.
+	Err error
+	// RenderErr is the first error in an ongoing rendering failure. It clears
+	// when output recovers. Audio and the playback state can continue meanwhile.
+	RenderErr error
 
 	// DownloadSpeed reports upstream body bytes read over the last second
 	// (including prefetch), or zero when idle or acceleration is off.

@@ -4,12 +4,64 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 	"unsafe"
 )
+
+func TestRejectedLoadRestoresProperties(t *testing.T) {
+	requireLibmpv(t)
+	c := newHeadlessClient(t)
+	defer c.TerminateDestroy()
+	if err := c.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetPropertyStringList("http-header-fields", []string{"X-A: 1,2", "X-B: q"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetPropertyStringList("sub-files", []string{"a,b.srt", "c.srt"}); err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"http-header-fields", "user-agent", "referrer", "stream-lavf-o", "start", "sub-files", "pause", "hwdec"}
+	read := func() map[string]any {
+		values := make(map[string]any)
+		for _, name := range names {
+			v, err := c.GetPropertyNode(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			values[name] = v
+		}
+		return values
+	}
+	before := read()
+	var rejected error
+	err := c.WithPropertyRollback(names, func() error {
+		for name, value := range map[string]string{
+			"user-agent": "test", "referrer": "test", "stream-lavf-o": "reconnect=1", "start": "1.5", "pause": "yes",
+		} {
+			if err := c.SetPropertyString(name, value); err != nil {
+				return err
+			}
+		}
+		for _, name := range []string{"http-header-fields", "sub-files"} {
+			if err := c.SetPropertyStringList(name, nil); err != nil {
+				return err
+			}
+		}
+		rejected = c.Command("loadfile", "unused.mkv", "invalid-mode")
+		return rejected
+	})
+	if rejected == nil || err != rejected {
+		t.Fatalf("expected just the rejected loadfile error, got %v", err)
+	}
+	if !reflect.DeepEqual(before, read()) {
+		t.Error("native properties changed after failed loadfile")
+	}
+}
 
 var configureOnce sync.Once
 

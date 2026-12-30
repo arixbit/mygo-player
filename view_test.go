@@ -25,12 +25,14 @@ type stubRenderer struct {
 	closed        bool
 }
 
-func (s *stubRenderer) SetViewportSize(w, h int) {
+func (s *stubRenderer) SetViewportSize(w, h int) bool {
 	s.mu.Lock()
+	changed := s.viewportW != w || s.viewportH != h
 	s.viewportW = w
 	s.viewportH = h
 	s.viewportCalls++
 	s.mu.Unlock()
+	return changed
 }
 
 func (s *stubRenderer) SetVideoSize(w, h int) {
@@ -423,6 +425,44 @@ func TestViewReportsPhysicalViewportSizeEvenPixels(t *testing.T) {
 	w, h, _ = stub.lastViewport()
 	if w != 124 || h != 100 {
 		t.Fatalf("1.25x fractional viewport: got (%d,%d), want (124,100)", w, h)
+	}
+}
+
+func TestViewKeepsPictureResolutionInTallViewport(t *testing.T) {
+	r := &stubRenderer{}
+	p := &Player{renderer: r, snap: Snapshot{VideoWidth: 1280, VideoHeight: 720}}
+	tt := ui.NewTester(func() { View(p).Style(style.Size(style.Fill)) }, 440, 860)
+	defer tt.Close()
+	tt.SetScale(3)
+	tt.Frame()
+	if w, h, _ := r.lastViewport(); w != 1280 || h != 720 {
+		t.Fatalf("720p in a tall window: rendering at %dx%d loses picture detail to the black bars", w, h)
+	}
+	p.mu.Lock()
+	p.snap.Panscan = 1
+	p.publishSnapLocked()
+	p.mu.Unlock()
+	p.notifyUI()
+	tt.Frame()
+	if w, h, _ := r.lastViewport(); w != 1320 || h != 2580 {
+		t.Fatalf("panscan needs the original viewport, got %dx%d", w, h)
+	}
+}
+
+func TestViewSoftwareSizeOverride(t *testing.T) {
+	sw := &swRenderer{}
+	p := &Player{renderer: sw}
+	snap := Snapshot{VideoWidth: 1280, VideoHeight: 720}
+	for _, limit := range []int{1920, -1, 0} {
+		p.SetMaxSWRenderDim(limit)
+		w, h := p.viewRenderSize(960, 1920, &snap)
+		want := renderSize{960, 1920}
+		if limit == 0 {
+			want = renderSize{960, 540}
+		}
+		if got := (renderSize{w, h}); got != want {
+			t.Errorf("limit %d: got %v, want %v", limit, got, want)
+		}
 	}
 }
 

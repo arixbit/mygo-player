@@ -21,8 +21,8 @@ func defaultAudioOutput() string {
 	return ""
 }
 
-func newRenderer(client *mpv.Client, onFrame func()) (*native.Texture, frameRenderer, error) {
-	r, err := newSWRenderer(client, onFrame)
+func newRenderer(client *mpv.Client, onFrame func(), onRenderError func(error)) (*native.Texture, frameRenderer, error) {
+	r, err := newSWRenderer(client, onFrame, onRenderError)
 	if err != nil {
 		return nil, nil, err
 	}

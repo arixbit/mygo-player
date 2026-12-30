@@ -25,7 +25,7 @@ import (
 var ErrClosed = errors.New("player: closed")
 
 type frameRenderer interface {
-	SetViewportSize(w, h int)
+	SetViewportSize(w, h int) bool
 	SetVideoSize(w, h int)
 	RequestRedraw()
 	FramesRendered() uint64
@@ -77,6 +77,7 @@ const (
 	propPausedForCache
 	propVideoDW
 	propVideoDH
+	propVideoRotation
 	propHWDecCurrent
 	propAID
 	propSID
@@ -127,6 +128,8 @@ var observedProperties = []observedProp{
 	{propPausedForCache, "paused-for-cache", mpv.FormatFlag},
 	{propVideoDW, "video-params/dw", mpv.FormatInt64},
 	{propVideoDH, "video-params/dh", mpv.FormatInt64},
+	// The display dimensions above precede file metadata and user rotation.
+	{propVideoRotation, "video-params/rotate", mpv.FormatInt64},
 	{propHWDecCurrent, "hwdec-current", mpv.FormatString},
 	{propAID, "aid", mpv.FormatString},
 	{propSID, "sid", mpv.FormatString},
@@ -189,6 +192,7 @@ type Player struct {
 	hwdecSuspended  bool            // guarded by cmdMu; true when hwdec was temporarily set to "no"
 	savedHWDec      string          // guarded by cmdMu; hwdec mode to restore on foreground resume
 	lastTarget      string          // guarded by cmdMu; reloaded by Play after keep-open=no EOF
+	pendingEntry    int64           // guarded by cmdMu; awaiting this loadfile's START_FILE
 	ssCache         screenshotCache // guarded by cmdMu; cleared on visual mutation/play/close
 	statsMeta       statsMetaCache  // guarded by cmdMu; invalidated by statsMetaGen
 
@@ -203,10 +207,12 @@ type Player struct {
 	eventGID     atomic.Uint64 // goroutine ID of eventLoop
 
 	// time-pos and cache notification throttling (see posNotifyInterval).
-	lastNotify       atomic.Int64 // UnixNano of the last notifyUI
-	lastCacheRefresh atomic.Int64 // UnixNano of the last demuxer-cache-state query
-	posForce         atomic.Bool  // next time-pos notifies immediately (seek/open)
-	posPending       atomic.Bool  // a throttled time-pos update awaits flushing
+	lastNotify       atomic.Int64             // UnixNano of the last notifyUI
+	lastCacheRefresh atomic.Int64             // UnixNano of the last demuxer-cache-state query
+	posForce         atomic.Bool              // next time-pos notifies immediately (seek/open)
+	posPending       atomic.Bool              // a throttled time-pos update awaits flushing
+	renderNotice     atomic.Pointer[Snapshot] // delivered on the event loop
+	videoAxesSwapped atomic.Bool              // effective rotation includes file metadata
 
 	mu             sync.RWMutex
 	bridgeToken    string // guarded by mu; excluded from user-facing titles and track names
@@ -402,7 +408,7 @@ func New(opts ...Options) (*Player, error) {
 		},
 	}
 
-	tex, renderer, err := newRenderer(client, p.notifyFrame)
+	tex, renderer, err := newRenderer(client, p.notifyFrame, p.reportRenderError)
 	if err != nil {
 		return nil, err
 	}
@@ -432,7 +438,9 @@ func New(opts ...Options) (*Player, error) {
 			func() { p.onBackgroundResume(bg) },
 		)
 	}
+	p.mu.Lock()
 	p.publishSnapLocked()
+	p.mu.Unlock()
 
 	ok = true
 	go p.eventLoop()
@@ -488,22 +496,21 @@ func (p *Player) FrameSize() (width, height int) {
 	return p.renderer.FrameSize()
 }
 
-// SetRenderSize sets the target physical pixel dimensions for video rendering.
+// SetRenderSize sets the physical viewport in pixels. By default, image-backed
+// renderers cap the longest side at the video's longest side before compositing.
 // Pass (0, 0) to revert to the video's native resolution.
 func (p *Player) SetRenderSize(width, height int) {
 	if p == nil || p.closed.Load() || p.renderer == nil {
 		return
 	}
-	prevW, prevH := p.renderer.FrameSize()
-	p.renderer.SetViewportSize(width, height)
-	if width != prevW || height != prevH {
+	if p.renderer.SetViewportSize(width, height) {
 		p.visualGen.Add(1)
 	}
 }
 
 // SetMaxSWRenderDim updates the longest-side pixel cap used by software
-// renderers (Windows/Linux) while preserving exact viewport aspect ratio.
-// 0 uses the automatic cap max(video longest side, 1920); >0 sets an explicit
+// renderers (Windows/Linux) while preserving the viewport aspect ratio.
+// 0 uses the video's longest side (1920 until known), >0 sets an explicit
 // pixel limit; <0 disables capping. It is a no-op on GPU-rendered platforms.
 func (p *Player) SetMaxSWRenderDim(maxDim int) {
 	if p == nil || p.closed.Load() || p.renderer == nil {
@@ -574,11 +581,14 @@ func (p *Player) Snapshot() Snapshot {
 	return s
 }
 
-// Open opens a local file path or network URL for playback.
+// Open submits a local path or URL for asynchronous playback. A non-nil
+// return rejects the request and preserves the current media. A nil return
+// means libmpv accepted the replacement and the previous media can stop.
+// Loading and decoding can still fail. Check Snapshot.Err in OnStateChange
+// or handle a non-nil error in OnEndFile.
 //
-// Open resets every per-file Snapshot field left over from the previous media
-// (position, duration, EOF, buffering, title, video size, track IDs, tracks,
-// error) and synchronizes Snapshot().Paused with opt.Paused immediately.
+// An accepted request clears the previous per-file fields, enters StateLoading
+// and reflects OpenOptions.Paused. It does not wait for the first frame.
 func (p *Player) Open(target string, opts ...OpenOptions) error {
 	if target == "" {
 		return errors.New("player: empty media target")
@@ -587,38 +597,18 @@ func (p *Player) Open(target string, opts ...OpenOptions) error {
 	if len(opts) > 0 {
 		opt = opts[0]
 	}
-
-	p.cmdMu.Lock()
-	if p.closed.Load() {
-		p.cmdMu.Unlock()
-		return ErrClosed
-	}
-	changed, err := p.openLocked(target, opt)
-	p.cmdMu.Unlock()
-	// Notify outside cmdMu so OnStateChange may call Player methods (or Close).
-	if changed {
-		p.notifyUI()
-	}
-	return err
+	return p.commandAndNotify(func() error { return p.openLocked(target, opt) })
 }
 
-func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err error) {
-	p.restoreSuspendedHWDecLocked()
-	accelerate := opt.NetworkAcceleration && isHTTPURL(target)
-	if useHTTPSBridge || accelerate {
-		if _, err := parseBridgeTarget(target); err != nil {
-			return false, err
-		}
-		for _, sub := range opt.Subtitles {
-			if _, err := parseBridgeTarget(sub); err != nil {
-				return false, err
-			}
+func (p *Player) openLocked(target string, opt OpenOptions) (err error) {
+	if _, err := parseBridgeTarget(target); err != nil {
+		return err
+	}
+	for _, sub := range opt.Subtitles {
+		if _, err := parseBridgeTarget(sub); err != nil {
+			return err
 		}
 	}
-	// Merge default and per-open HTTP configuration, always resetting previous
-	// per-open headers so credentials never leak across opens. Per-open keys
-	// override defaults case-insensitively ("authorization" replaces
-	// "Authorization").
 	headers := mergeHeaders(p.defaultHeaders, opt.Headers)
 	ua := p.defaultUA
 	if opt.UserAgent != "" {
@@ -628,73 +618,109 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 	if opt.Referrer != "" {
 		ref = opt.Referrer
 	}
-	if err := p.applyHTTPConfig(headers, ua, ref); err != nil {
-		return false, err
-	}
-	p.activeHeaders = headers
-	p.activeUA = ua
-	p.activeReferrer = ref
 
+	// Prepare the bridge and all subtitle URLs before mutating mpv. A failed
+	// registration must leave the previous stream and its meter running.
 	if p.httpsBridge != nil {
-		p.httpsBridge.ResetSession()
+		finish := p.httpsBridge.beginOpen()
+		defer func() { finish(err == nil) }()
+	} else {
+		defer func() {
+			if err != nil && p.httpsBridge != nil {
+				p.httpsBridge.Close()
+				p.httpsBridge = nil
+				p.mu.Lock()
+				p.bridgeToken = ""
+				p.mu.Unlock()
+			}
+		}()
 	}
-	p.download.Store(nil)
 	var network *mediaNetwork
-	if accelerate {
+	if opt.NetworkAcceleration && isHTTPURL(target) {
 		network = newMediaNetwork()
 	}
 	loadTarget, err := p.proxyTargetLocked(target, headers, ua, ref, network)
 	if err != nil {
-		return false, err
+		return err
 	}
-	if p.networkReconnect && !p.customLavfOpts {
-		if isHTTPURL(loadTarget) {
-			_ = p.client.SetPropertyString("stream-lavf-o", defaultReconnectLavfOpts)
-		} else {
-			_ = p.client.SetPropertyString("stream-lavf-o", "")
-		}
-	}
-
-	if err := p.client.SetPropertyFlag("pause", opt.Paused); err != nil {
-		return false, err
-	}
-	if opt.StartTime > 0 {
-		if err := p.client.SetPropertyString("start", strconv.FormatFloat(opt.StartTime.Seconds(), 'f', 3, 64)); err != nil {
-			return false, err
-		}
-	} else {
-		_ = p.client.SetPropertyString("start", "none")
-	}
-	if len(opt.Subtitles) > 0 {
-		subs := opt.Subtitles
-		if useHTTPSBridge {
-			subs = make([]string, len(opt.Subtitles))
-			for i, s := range opt.Subtitles {
-				proxied, perr := p.proxyTargetLocked(s, headers, ua, ref, nil)
-				if perr != nil {
-					return false, perr
-				}
-				subs[i] = proxied
+	subs := opt.Subtitles
+	if useHTTPSBridge && len(subs) > 0 {
+		subs = make([]string, len(opt.Subtitles))
+		for i, sub := range opt.Subtitles {
+			subs[i], err = p.proxyTargetLocked(sub, headers, ua, ref, nil)
+			if err != nil {
+				return err
 			}
 		}
-		if err := p.client.SetPropertyStringList("sub-files", subs); err != nil {
-			return false, err
-		}
-	} else {
-		_ = p.client.SetPropertyStringList("sub-files", nil)
 	}
 
+	start := "none"
+	if opt.StartTime > 0 {
+		start = strconv.FormatFloat(opt.StartTime.Seconds(), 'f', 3, 64)
+	}
+	props := []string{"http-header-fields", "user-agent", "referrer", "start", "sub-files", "pause"}
+	reconnect := p.networkReconnect && !p.customLavfOpts
+	if reconnect {
+		props = append(props, "stream-lavf-o")
+	}
 	if p.fellBack {
-		if err := p.applyHWDecLocked(HWDecAutoCopy); err != nil {
-			return false, err
+		props = append(props, "hwdec")
+	}
+	err = p.client.WithPropertyRollback(props, func() error {
+		if err := p.applyHTTPConfig(headers, ua, ref); err != nil {
+			return err
 		}
+		if reconnect {
+			lavf := ""
+			if isHTTPURL(loadTarget) {
+				lavf = defaultReconnectLavfOpts
+			}
+			if err := p.client.SetPropertyString("stream-lavf-o", lavf); err != nil {
+				return err
+			}
+		}
+		if err := p.client.SetPropertyString("start", start); err != nil {
+			return err
+		}
+		if err := p.client.SetPropertyStringList("sub-files", subs); err != nil {
+			return err
+		}
+		if p.fellBack {
+			if err := p.client.SetPropertyString("hwdec", string(HWDecAutoCopy)); err != nil {
+				return err
+			}
+		}
+		if err := p.client.SetPropertyFlag("pause", opt.Paused); err != nil {
+			return err
+		}
+		result, err := p.client.CommandNode("loadfile", loadTarget, "replace")
+		if err != nil {
+			return err
+		}
+		entry, _ := result.(map[string]any)
+		p.pendingEntry = asInt64(entry["playlist_entry_id"])
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	p.activeHeaders, p.activeUA, p.activeReferrer = headers, ua, ref
+	p.lastTarget = loadTarget
+	if network != nil {
+		p.download.Store(&network.meter)
+	} else {
+		p.download.Store(nil)
+	}
+	if p.fellBack {
+		p.configuredHWDec = HWDecAutoCopy
 		p.fellBack = false
 	}
+	p.restoreSuspendedHWDecLocked()
 	p.markVisualDirty()
 	p.statsMetaGen.Add(1)
 	p.ssCache = screenshotCache{}
 	p.statsMeta = statsMetaCache{}
-
 	p.cancelSubtitleFontLocked()
 	p.mu.Lock()
 	p.fileLoaded = false
@@ -704,21 +730,7 @@ func (p *Player) openLocked(target string, opt OpenOptions) (changed bool, err e
 	p.publishSnapLocked()
 	p.mu.Unlock()
 	p.posForce.Store(true)
-	p.lastTarget = loadTarget
-	if network != nil {
-		p.download.Store(&network.meter)
-	}
-
-	if err := p.client.Command("loadfile", loadTarget, "replace"); err != nil {
-		p.stopAccelerationLocked()
-		p.mu.Lock()
-		p.snap.State = StateError
-		p.snap.Err = err
-		p.publishSnapLocked()
-		p.mu.Unlock()
-		return true, err
-	}
-	return true, nil
+	return nil
 }
 
 // resetMediaLocked clears every per-file Snapshot field. Caller holds p.mu.
@@ -831,6 +843,7 @@ func (p *Player) Stop() error {
 		if err := p.client.Command("stop"); err != nil {
 			return err
 		}
+		p.pendingEntry = 0
 		p.stopAccelerationLocked()
 		p.mu.Lock()
 		p.fileLoaded = false
@@ -1437,8 +1450,8 @@ func (p *Player) SetVideoRotate(deg int) error {
 
 // SetPanscan crops the video to fill the View's aspect ratio: 0 (default)
 // letterboxes the whole picture, 1 fills the viewport completely (cropping
-// edges). Values must be within [0, 1]. Because View renders at the full
-// viewport size, subtitles stay sharp and inside the visible area.
+// edges). Values must be within [0, 1]. With cropping enabled libmpv uses
+// the viewport aspect ratio so subtitles stay inside the visible area.
 // Mirrored in Snapshot().Panscan.
 func (p *Player) SetPanscan(v float64) error {
 	return p.tune(func() error {
@@ -1614,6 +1627,27 @@ func (p *Player) notifyFrame() {
 	if inv != nil {
 		inv()
 	}
+}
+
+// A callback can call Close, which waits for the render worker. Publish the
+// diagnostic here but always dispatch callbacks from the event loop.
+func (p *Player) reportRenderError(err error) {
+	p.mu.Lock()
+	if p.closing.Load() || (p.snap.RenderErr == nil) == (err == nil) {
+		p.mu.Unlock()
+		return
+	}
+	p.snap.RenderErr = err
+	p.publishSnapLocked()
+	// Preserve a diagnostic for OnLog even if the next frame succeeds
+	// before the event loop wakes. OnStateChange reads the live snapshot.
+	if err != nil {
+		p.renderNotice.Store(p.snapPtr.Load())
+	} else {
+		p.renderNotice.CompareAndSwap(nil, p.snapPtr.Load())
+	}
+	p.mu.Unlock()
+	p.client.Wakeup()
 }
 
 func (p *Player) notifyUI() {
@@ -1797,13 +1831,11 @@ func (p *Player) applyHTTPConfig(headers map[string]string, ua, ref string) erro
 	if err := p.client.SetPropertyStringList("http-header-fields", fields); err != nil {
 		return fmt.Errorf("player: set http-header-fields: %w", err)
 	}
-	if effUA != "" {
-		if err := p.client.SetPropertyString("user-agent", effUA); err != nil {
-			return fmt.Errorf("player: set user-agent: %w", err)
-		}
-	} else {
-		// Restore mpv default UA rather than leaking a previous custom UA.
-		_ = p.client.SetPropertyString("user-agent", "libmpv")
+	if effUA == "" {
+		effUA = "libmpv"
+	}
+	if err := p.client.SetPropertyString("user-agent", effUA); err != nil {
+		return fmt.Errorf("player: set user-agent: %w", err)
 	}
 	if err := p.client.SetPropertyString("referrer", effRef); err != nil {
 		return fmt.Errorf("player: set referrer: %w", err)
@@ -1926,6 +1958,16 @@ func (p *Player) eventLoop() {
 	}()
 	for {
 		p.flushSubtitleFontLogs()
+		if notice := p.renderNotice.Swap(nil); notice != nil && !p.closing.Load() {
+			if err := notice.RenderErr; err != nil && p.opts.OnLog != nil {
+				switch p.opts.LogLevel {
+				case "", "no", "fatal":
+				default:
+					p.opts.OnLog("error", "render", err.Error())
+				}
+			}
+			p.notifyUI()
+		}
 		if p.closing.Load() {
 			return
 		}
@@ -1966,6 +2008,14 @@ func (p *Player) eventLoop() {
 				}
 			}
 		case mpv.EventStartFile:
+			// Open can still be publishing the accepted request. Ignore queued
+			// starts for earlier entries when several opens happen in succession.
+			p.cmdMu.Lock()
+			if p.pendingEntry != 0 && ev.Data != nil && (*mpv.StartFileEvent)(ev.Data).PlaylistEntryID != p.pendingEntry {
+				p.cmdMu.Unlock()
+				continue
+			}
+			p.pendingEntry = 0
 			p.markVisualDirty()
 			p.statsMetaGen.Add(1)
 			p.mu.Lock()
@@ -1976,9 +2026,15 @@ func (p *Player) eventLoop() {
 			p.snap.EOF = false
 			p.publishSnapLocked()
 			p.mu.Unlock()
+			p.cmdMu.Unlock()
 			p.posForce.Store(true)
 			p.notifyUI()
 		case mpv.EventFileLoaded:
+			p.cmdMu.Lock()
+			if p.pendingEntry != 0 {
+				p.cmdMu.Unlock()
+				continue
+			}
 			p.markVisualDirty()
 			p.statsMetaGen.Add(1)
 			p.mu.Lock()
@@ -1986,6 +2042,7 @@ func (p *Player) eventLoop() {
 			p.recomputeStateLocked()
 			p.publishSnapLocked()
 			p.mu.Unlock()
+			p.cmdMu.Unlock()
 			p.refreshTracks()
 			p.refreshChapters()
 			p.refreshCacheRanges(true)
@@ -2035,11 +2092,6 @@ func (p *Player) eventLoop() {
 }
 
 func (p *Player) handleEndFile(ev *mpv.Event) {
-	if p.subtitleFonts != nil {
-		p.cmdMu.Lock()
-		p.cancelSubtitleFontLocked()
-		p.cmdMu.Unlock()
-	}
 	var endErr error
 	reason := mpv.EndFileEOF
 	if ev.Data != nil {
@@ -2049,6 +2101,18 @@ func (p *Player) handleEndFile(ev *mpv.Event) {
 			endErr = &mpv.Error{Code: ef.Error, Op: "playback", Msg: mpv.ErrorString(ef.Error)}
 		}
 	}
+	p.cmdMu.Lock()
+	if p.pendingEntry != 0 && ev.Data != nil && (*mpv.EndFileEvent)(ev.Data).PlaylistEntryID != p.pendingEntry {
+		// The old file ended after a replacement was accepted. Do not reset
+		// the new snapshot, but preserve the old file's end notification.
+		p.cmdMu.Unlock()
+		if (endErr != nil || !p.eofNotified) && p.opts.OnEndFile != nil && !p.closing.Load() {
+			p.opts.OnEndFile(endErr)
+		}
+		return
+	}
+	p.pendingEntry = 0
+	p.cancelSubtitleFontLocked()
 	p.markVisualDirty()
 	p.statsMetaGen.Add(1)
 	p.mu.Lock()
@@ -2070,6 +2134,7 @@ func (p *Player) handleEndFile(ev *mpv.Event) {
 	}
 	p.publishSnapLocked()
 	p.mu.Unlock()
+	p.cmdMu.Unlock()
 	p.notifyUI()
 	if deliver && p.opts.OnEndFile != nil && !p.closing.Load() {
 		p.opts.OnEndFile(endErr)
@@ -2084,6 +2149,32 @@ func durationFromSeconds(sec float64) time.Duration {
 }
 
 func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
+	if id == propPause {
+		// Open may have rolled back a rejected replacement, or SetHWDec
+		// may have restored a temporary pause. Sample the committed value
+		// under cmdMu so queued intermediate events cannot overwrite it.
+		changed := false
+		err := p.withCommand(func() error {
+			paused, err := p.client.GetPropertyFlag("pause")
+			if err != nil {
+				return err
+			}
+			p.mu.Lock()
+			changed = p.snap.Paused != paused
+			if changed {
+				p.snap.Paused = paused
+				p.recomputeStateLocked()
+				p.publishSnapLocked()
+			}
+			p.mu.Unlock()
+			return nil
+		})
+		if err == nil && changed {
+			p.markVisualDirty()
+			p.notifyUI()
+		}
+		return
+	}
 	if id == propVideoRotate {
 		p.refreshVideoRotate()
 		return
@@ -2140,22 +2231,8 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 	hasInt := ep.Format == mpv.FormatInt64 && ep.Data != nil
 	hasStr := ep.Format == mpv.FormatString && ep.Data != nil
 
-	// Recheck after SetHWDec releases cmdMu so its temporary pause never
-	// becomes a user-visible paused state.
-	if runtime.GOOS == "ios" && id == propPause && hasFlag && *(*int32)(ep.Data) != 0 {
-		if paused, err := p.GetPropertyString("pause"); err == nil && paused == "no" {
-			return
-		}
-	}
-
 	p.mu.Lock()
 	switch id {
-	case propPause:
-		if hasFlag {
-			p.snap.Paused = *(*int32)(ep.Data) != 0
-			p.recomputeStateLocked()
-			changed, snapDirty, visualDirty = true, true, true
-		}
 	case propDuration:
 		if hasDouble {
 			p.snap.Duration = max(durationFromSeconds(*(*float64)(ep.Data)), 0)
@@ -2228,6 +2305,11 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 		} else if isNone {
 			p.snap.VideoHeight = 0
 			changed, snapDirty, visualDirty, statsDirty = true, true, true, true
+		}
+	case propVideoRotation:
+		swapped := hasInt && *(*int64)(ep.Data)%180 == 90
+		if p.videoAxesSwapped.Swap(swapped) != swapped {
+			changed, visualDirty = true, true
 		}
 	case propHWDecCurrent:
 		if hasStr {

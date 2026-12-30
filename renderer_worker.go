@@ -1,6 +1,7 @@
 package player
 
 import (
+	"fmt"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -8,7 +9,7 @@ import (
 	"github.com/arixbit/mygo-player/internal/mpv"
 )
 
-const defaultSWAutoMaxDim = 1920
+const unknownVideoMaxDim = 1920
 
 type renderSize struct{ w, h int }
 
@@ -19,13 +20,14 @@ type renderWorker struct {
 	stop chan struct{}
 	done chan struct{}
 
-	software    bool
-	sizeMu      sync.Mutex
-	viewport    renderSize
-	video       renderSize
-	maxSWDim    int // 0 = auto (max(video, 1920)), >0 = explicit longest-side cap, <0 = uncapped
-	forceRedraw atomic.Bool
-	framesDrawn atomic.Uint64
+	software      bool
+	sizeMu        sync.Mutex
+	viewport      renderSize
+	video         renderSize
+	maxSWDim      int // 0 = source size, >0 = explicit longest-side cap, <0 = uncapped
+	forceRedraw   atomic.Bool
+	framesDrawn   atomic.Uint64
+	onRenderError func(error)
 }
 
 func (r *renderWorker) start(software bool, run func(chan<- error)) error {
@@ -45,11 +47,16 @@ func (r *renderWorker) start(software bool, run func(chan<- error)) error {
 	return err
 }
 
-func (r *renderWorker) SetViewportSize(w, h int) { r.setSize(&r.viewport, w, h) }
+func (r *renderWorker) SetViewportSize(w, h int) bool { return r.setSize(&r.viewport, w, h) }
 
 func (r *renderWorker) SetVideoSize(w, h int) { r.setSize(&r.video, w, h) }
 
 func (r *renderWorker) setSize(size *renderSize, w, h int) bool {
+	if max(w, h) > maxRenderDim {
+		// Clamp both dimensions together so very wide displays keep their aspect.
+		bounded := capRenderSize(renderSize{w, h}, renderSize{}, maxRenderDim, r.software)
+		w, h = bounded.w, bounded.h
+	}
 	if r.software {
 		w, h = normalizeSWDim(w, h)
 	} else {
@@ -80,39 +87,38 @@ func (r *renderWorker) targetSize() renderSize {
 	r.sizeMu.Lock()
 	vp, vid, capDim := r.viewport, r.video, r.maxSWDim
 	r.sizeMu.Unlock()
-	if vp.w > 0 && vp.h > 0 {
-		if r.software {
-			return capSWRenderSize(vp, vid, capDim)
-		}
-		return vp
+	if vp.w <= 0 || vp.h <= 0 {
+		vp = vid
 	}
-	if r.software {
-		return capSWRenderSize(vid, vid, capDim)
+	if !r.software {
+		capDim = 0
 	}
-	return vid
+	return capRenderSize(vp, vid, capDim, r.software)
 }
 
-// capSWRenderSize caps software render dimensions to avoid wasting CPU
-// upscaling low-resolution videos to 4K/HiDPI viewports, while preserving the
-// exact viewport aspect ratio (so panscan and subtitle layout remain accurate).
-// maxDim == 0 applies the automatic cap max(video longest side, 1920); maxDim > 0
-// caps the longest side to maxDim; maxDim < 0 disables capping.
-func capSWRenderSize(target, video renderSize, maxDim int) renderSize {
+// Keep the viewport aspect for panscan and subtitles. Let the compositor
+// handle upscaling instead of allocating a screen-sized buffer for each frame.
+func capRenderSize(target, video renderSize, maxDim int, software bool) renderSize {
 	if target.w <= 0 || target.h <= 0 || maxDim < 0 {
 		return target
 	}
 	limit := maxDim
 	if limit == 0 {
-		limit = max(max(video.w, video.h), defaultSWAutoMaxDim)
+		limit = max(video.w, video.h)
+		if video.w <= 0 || video.h <= 0 {
+			limit = unknownVideoMaxDim
+		}
 	}
 	longest := max(target.w, target.h)
 	if longest <= limit {
 		return target
 	}
 	scale := float64(limit) / float64(longest)
-	w := int(math.Round(float64(target.w) * scale))
-	h := int(math.Round(float64(target.h) * scale))
-	w, h = normalizeSWDim(w, h)
+	w := max(1, int(math.Round(float64(target.w)*scale)))
+	h := max(1, int(math.Round(float64(target.h)*scale)))
+	if software {
+		w, h = normalizeSWDim(w, h)
+	}
 	return renderSize{w, h}
 }
 
@@ -141,8 +147,8 @@ func (r *renderWorker) signalWake() {
 	}
 }
 
-func (r *renderWorker) renderFrames(rctx *mpv.RenderContext, render func(w, h int, blockTarget bool) bool, onFrame func()) {
-	var hasFrame, pendingFrame bool
+func (r *renderWorker) renderFrames(rctx *mpv.RenderContext, render func(w, h int, blockTarget bool) (bool, error), onFrame func()) {
+	var hasFrame, pendingFrame, failed bool
 	for {
 		select {
 		case <-r.stop:
@@ -162,9 +168,24 @@ func (r *renderWorker) renderFrames(rctx *mpv.RenderContext, render func(w, h in
 			continue
 		}
 		size := r.targetSize()
-		if size.w <= 0 || size.h <= 0 || !render(size.w, size.h, !forced || needRender) {
+		if size.w <= 0 || size.h <= 0 {
 			continue
 		}
+		drawn, err := render(size.w, size.h, !forced || needRender)
+		if err != nil {
+			if !failed && r.onRenderError != nil {
+				r.onRenderError(fmt.Errorf("player: render %dx%d: %w", size.w, size.h, err))
+			}
+			failed = true
+			continue
+		}
+		if !drawn { // Suspended or temporarily out of free surfaces.
+			continue
+		}
+		if failed && r.onRenderError != nil {
+			r.onRenderError(nil)
+		}
+		failed = false
 		rctx.ReportSwap()
 		pendingFrame = false
 		hasFrame = true

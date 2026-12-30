@@ -160,6 +160,11 @@ type EventProperty struct {
 	Data   unsafe.Pointer
 }
 
+// StartFileEvent matches libmpv's mpv_event_start_file.
+type StartFileEvent struct {
+	PlaylistEntryID int64
+}
+
 // EndFileEvent matches libmpv's mpv_event_end_file.
 type EndFileEvent struct {
 	Reason                   EndFileReason

@@ -44,11 +44,11 @@ func fillOpaqueAlphaParallel(pix []byte) {
 	wg.Add(workers - 1)
 	for w := range workers - 1 {
 		start := w * chunk
-		end := start + chunk
-		go func(s []byte) {
+		s := pix[start : start+chunk]
+		go func() {
 			fillOpaqueAlphaChunk(s)
 			wg.Done()
-		}(pix[start:end])
+		}()
 	}
 	fillOpaqueAlphaChunk(pix[(workers-1)*chunk:])
 	wg.Wait()

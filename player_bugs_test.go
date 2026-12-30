@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/arixbit/mygo-player/internal/mpv"
 )
@@ -305,6 +306,68 @@ func TestBug2CloseInsideOnStateChange(t *testing.T) {
 	})
 }
 
+func TestRenderErrorLoggedOnceAndCloseFromCallback(t *testing.T) {
+	requireLibMPVAndFFmpeg(t)
+	var current atomic.Pointer[Player]
+	var logged atomic.Int32
+	failure := errors.New("render test failure")
+	recovered := make(chan error, 1)
+	p := newTestPlayer(t, Options{
+		LogLevel: "error",
+		OnLog: func(level, prefix, text string) {
+			if prefix == "render" {
+				if level != "error" || text != failure.Error() {
+					t.Errorf("unexpected diagnostic: %s %s", level, text)
+				}
+				logged.Add(1)
+			}
+		},
+		OnStateChange: func() {
+			p := current.Load()
+			if p == nil || logged.Load() == 0 {
+				return
+			}
+			if !p.onEventGoroutine() {
+				t.Error("render notification dispatched outside the event loop")
+			}
+			if p.Snapshot().RenderErr != nil {
+				p.reportRenderError(nil)
+				return
+			}
+			recovered <- p.Close()
+		},
+	})
+	current.Store(p)
+	p.reportRenderError(failure)
+	select {
+	case err := <-recovered:
+		if err != nil || logged.Load() != 1 || p.Snapshot().RenderErr != nil {
+			t.Fatalf("Close=%v logs=%d RenderErr=%v", err, logged.Load(), p.Snapshot().RenderErr)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("render notification, recovery or Close blocked")
+	}
+}
+
+func TestRenderErrorDoesNotOverwritePlaybackFailure(t *testing.T) {
+	playErr := errors.New("load failed")
+	p := &Player{snap: Snapshot{State: StateError, Err: playErr}}
+	first := errors.New("render failed")
+	p.reportRenderError(first)
+	notice := p.renderNotice.Load()
+	p.reportRenderError(errors.New("another frame failed"))
+	if notice == nil || p.renderNotice.Load() != notice || p.Snapshot().RenderErr != first {
+		t.Fatal("repeated render errors should preserve the first failure without a notification storm")
+	}
+	p.reportRenderError(nil)
+	if p.renderNotice.Load() != notice {
+		t.Fatal("immediate recovery discarded the queued diagnostic")
+	}
+	if s := p.Snapshot(); s.RenderErr != nil || s.Err != playErr || s.State != StateError {
+		t.Fatal("render recovery cleared a playback failure")
+	}
+}
+
 func TestBug2CloseInsideOnEndFileKeepOpen(t *testing.T) {
 	ffmpeg := requireLibMPVAndFFmpeg(t)
 	clip := genClip(t, ffmpeg, "short.mkv", clipSpec{dur: 1})
@@ -414,6 +477,13 @@ func TestBug3OpenClearsPreviousMediaAndSyncsPaused(t *testing.T) {
 		s := p.Snapshot()
 		return len(s.Tracks) > 0 && s.Position > 300*time.Millisecond && s.VideoWidth == 320
 	})
+	// A pause event queued while staging a replacement can arrive after
+	// loadfile failed and the native pause flag was already restored.
+	paused := int32(1)
+	p.handlePropertyChange(propPause, &mpv.EventProperty{Format: mpv.FormatFlag, Data: unsafe.Pointer(&paused)})
+	if p.Snapshot().Paused {
+		t.Fatal("stale pause event interrupted the current media")
+	}
 	if err := p.Open(clip, OpenOptions{Paused: true}); err != nil {
 		t.Fatalf("Open(second, paused): %v", err)
 	}
@@ -435,6 +505,61 @@ func TestBug3OpenClearsPreviousMediaAndSyncsPaused(t *testing.T) {
 	waitFor(t, 8*time.Second, "playing after Open(Paused:false)", func() bool {
 		return p.Snapshot().State == StatePlaying
 	})
+}
+
+func TestOpenWhilePreviousEventsAreQueued(t *testing.T) {
+	clip := genClip(t, requireLibMPVAndFFmpeg(t), "queued.mkv", clipSpec{dur: 5})
+	var current atomic.Pointer[Player]
+	var blocked, check, stale atomic.Bool
+	entered, resume := make(chan struct{}), make(chan struct{})
+	p := newTestPlayer(t, Options{OnStateChange: func() {
+		p := current.Load()
+		if p == nil || !p.onEventGoroutine() {
+			return
+		}
+		s := p.Snapshot()
+		if check.Load() && (s.State == StateIdle || s.State == StateError || s.State == StatePlaying) {
+			stale.Store(true)
+		}
+		if s.State == StatePlaying && blocked.CompareAndSwap(false, true) {
+			close(entered)
+			select {
+			case <-resume:
+			case <-time.After(10 * time.Second):
+				t.Error("event loop blocked too long")
+			}
+		}
+	}})
+	current.Store(p)
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	if err := p.Open(clip); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first media did not start playing")
+	}
+	if err := p.Open(filepath.Join(t.TempDir(), "missing.mkv")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 3*time.Second, "native failure while the event loop is busy", func() bool {
+		idle, err := p.client.GetPropertyFlag("idle-active")
+		return err == nil && idle
+	})
+	if err := p.Open(clip, OpenOptions{Paused: true}); err != nil {
+		t.Fatal(err)
+	}
+	check.Store(true)
+	release()
+	waitFor(t, 5*time.Second, "last replacement", func() bool {
+		s := p.Snapshot()
+		return s.State == StatePaused && s.Duration > 0 && s.Err == nil
+	})
+	if stale.Load() {
+		t.Fatal("an older event overwrote the latest open")
+	}
 }
 
 // --- Bug 4: StartMuted keeps an audible volume ---

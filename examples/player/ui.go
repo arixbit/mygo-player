@@ -107,7 +107,12 @@ func (a *demoApp) refresh() {
 		}
 	}
 	d.audioOnly = has && !d.loading && len(s.Tracks) > 0 && s.VideoWidth == 0 && !video
-	d.picture = has && s.VideoWidth > 0 && !d.loading
+	if has && !d.loading && !d.audioOnly && s.RenderErr != nil {
+		d.failed = true
+		d.file = mediaName("", a.target)
+		d.reason = friendlyError(s.RenderErr)
+	}
+	d.picture = has && s.VideoWidth > 0 && !d.loading && !d.failed
 	if !has {
 		a.hitClickDone, a.clickUndo = false, nil
 		a.scrubbing, a.volDragging = false, false
@@ -257,7 +262,7 @@ func (a *demoApp) view() {
 			style.Background(transparent)).PassThrough(true).Children(func() {
 			ui.Box().Key("hud-center").Style(center).PassThrough(true).Children(func() {
 				ui.Show(func() bool { return a.state.Get().failed }, a.errorCard)
-				ui.Show(func() bool { d := a.state.Get(); return d.has && (d.loading || d.buffering) }, a.loadingPill)
+				ui.Show(func() bool { d := a.state.Get(); return d.has && !d.failed && (d.loading || d.buffering) }, a.loadingPill)
 			})
 			ui.DynamicOn(func() player.SubtitleFontStatus { return a.state.Get().font }, func(status player.SubtitleFontStatus) {
 				if !a.subtitleFontNotice(status) {
@@ -479,7 +484,12 @@ func (a *demoApp) errorCard() {
 		style.Background(hudSurface), style.BorderWidth(1), style.BorderColor(hudHairline),
 		style.Shadow(style.BoxShadow{Y: 12, Blur: 40, Color: hudShadow}), overlayTransition).Children(func() {
 		ui.Icon(iconAlert).Style(style.FontSize(32), style.TextColor(hudDanger))
-		ui.Text("Can’t Play This Video").Style(style.FontSize(17), style.FontWeight(style.Bold), style.TextColor(hudText), style.TextAlign(style.Center))
+		ui.Text(func() string {
+			if a.state.Get().has {
+				return "Can’t Display Video"
+			}
+			return "Can’t Play This Video"
+		}).Style(style.FontSize(17), style.FontWeight(style.Bold), style.TextColor(hudText), style.TextAlign(style.Center))
 		ui.Text(func() string { return a.state.Get().file }).Style(style.FontSize(13), style.TextColor(hudText),
 			style.TextAlign(style.Center), style.SingleLine(true)).TruncateMiddle()
 		ui.Text(reason).Style(style.FontSize(13), style.TextColor(hudMuted), style.TextAlign(style.Center))

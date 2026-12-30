@@ -279,11 +279,21 @@ func TestIntegrationMKVPlaybackAndM2(t *testing.T) {
 	}
 	waitFor(t, 4*time.Second, "paused state", func() bool { return p.Snapshot().Paused })
 
-	p.SetRenderSize(640, 480)
-	waitFor(t, 4*time.Second, "resized frame 640x480 while paused", func() bool {
+	p.SetRenderSize(160, 120)
+	waitFor(t, 4*time.Second, "resized frame 160x120 while paused", func() bool {
 		w, h := p.FrameSize()
-		return w == 640 && h == 480
+		return w == 160 && h == 120
 	})
+	p.SetRenderSize(5120, 3840)
+	waitFor(t, 4*time.Second, "source-sized frame on a 5K viewport", func() bool {
+		w, h := p.FrameSize()
+		return w == 320 && h == 240
+	})
+	gen := p.visualGen.Load()
+	p.SetRenderSize(5120, 3840)
+	if p.visualGen.Load() != gen {
+		t.Fatal("unchanged capped viewport invalidated the screenshot cache")
+	}
 
 	if err := p.Seek(1 * time.Second); err != nil {
 		t.Fatalf("Seek: %v", err)

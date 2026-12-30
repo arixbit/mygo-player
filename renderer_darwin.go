@@ -304,10 +304,12 @@ func (r *darwinRenderer) MarkSurfaceDirty() {
 	r.dirtyGen.Add(1)
 }
 
-func (r *darwinRenderer) SetViewportSize(w, h int) {
-	if r.renderWorker.setSize(&r.viewport, w, h) {
+func (r *darwinRenderer) SetViewportSize(w, h int) bool {
+	changed := r.renderWorker.SetViewportSize(w, h)
+	if changed {
 		r.dirtyGen.Add(1)
 	}
+	return changed
 }
 
 func (r *darwinRenderer) SetVideoSize(w, h int) {
@@ -393,12 +395,12 @@ func (r *darwinRenderer) ReadLastSurfaceRGBA() (*image.RGBA, bool) {
 	return &image.RGBA{Pix: pix, Stride: rowBytes, Rect: image.Rect(0, 0, w, h)}, true
 }
 
-func newRenderer(client *mpv.Client, _ func()) (*native.Texture, frameRenderer, error) {
+func newRenderer(client *mpv.Client, _ func(), onRenderError func(error)) (*native.Texture, frameRenderer, error) {
 	if err := initDarwinGL(); err != nil {
 		return nil, nil, fmt.Errorf("player: macOS OpenGL/IOSurface init failed: %w", err)
 	}
 	tex := native.NewTexture()
-	r := &darwinRenderer{client: client, tex: tex}
+	r := &darwinRenderer{client: client, tex: tex, renderWorker: renderWorker{onRenderError: onRenderError}}
 	if err := r.start(false, r.run); err != nil {
 		return nil, nil, err
 	}
@@ -492,14 +494,14 @@ func (r *darwinRenderer) run(ready chan<- error) {
 		{Type: mpv.RenderParamInvalid},
 	}
 
-	r.renderFrames(rctx, func(w, h int, _ bool) bool {
+	r.renderFrames(rctx, func(w, h int, _ bool) (bool, error) {
 		// Snapshot dirtyGen BEFORE rendering so any concurrent Seek/Open/property
 		// mutation during rctx.Render keeps renderedGen < dirtyGen.
 		gen := r.dirtyGen.Load()
 
 		slot, err := pool.acquire(w, h, time.Now())
 		if err != nil {
-			return false
+			return false, err
 		}
 
 		fbo = mpv.OpenGLFBO{
@@ -514,7 +516,7 @@ func (r *darwinRenderer) run(ready chan<- error) {
 		flipY = 0
 		err = rctx.Render(renderParams[:])
 		if err != nil {
-			return false
+			return false, fmt.Errorf("macOS OpenGL: %w", err)
 		}
 
 		// Synchronize just this frame's GL commands via a GLsync fence on
@@ -528,7 +530,7 @@ func (r *darwinRenderer) run(ready chan<- error) {
 		r.tex.Present(slot.surface)
 		r.setLastSurface(slot.surface, w, h)
 		r.renderedGen.Store(gen)
-		return true
+		return true, nil
 	}, nil)
 }
 

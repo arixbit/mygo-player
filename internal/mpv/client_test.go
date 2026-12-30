@@ -5,11 +5,31 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"unsafe"
 
 	"github.com/egoist/mygo/ffi"
 )
+
+func TestClientABI(t *testing.T) {
+	for _, tc := range []struct {
+		version uint64
+		wantErr string
+	}{
+		{0, "0.0"}, {1<<16 | 109, "1.109"}, {2 << 16, ""},
+		{2<<16 | 5, ""}, {2<<16 | 65535, ""}, {3 << 16, "3.0"},
+	} {
+		err := checkClientABI(tc.version)
+		if tc.wantErr == "" {
+			if err != nil {
+				t.Errorf("compatible version rejected: %v", err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), "2.x") {
+			t.Errorf("expected actual %s and required 2.x, got %v", tc.wantErr, err)
+		}
+	}
+}
 
 func TestABIStructLayouts(t *testing.T) {
 	if got := unsafe.Sizeof(Node{}); got != 16 {

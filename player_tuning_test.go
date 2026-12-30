@@ -165,6 +165,8 @@ func TestTuningVideoRotate(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	waitFor(t, 8*time.Second, "loaded", func() bool { return p.Snapshot().State == StatePaused })
+	tt := ui.NewTester(func() { View(p).Style(style.Size(style.Fill)) }, 300, 600)
+	defer tt.Close()
 	for _, deg := range []int{90, 180, 270, 0} {
 		if err := p.SetVideoRotate(deg); err != nil {
 			t.Fatalf("SetVideoRotate(%d): %v", deg, err)
@@ -175,6 +177,15 @@ func TestTuningVideoRotate(t *testing.T) {
 		if raw, _ := p.GetPropertyString("video-rotate"); raw != strconv.Itoa(deg) {
 			t.Fatalf("mpv video-rotate = %q, want %d", raw, deg)
 		}
+		wantW, wantH := 240, 120
+		if deg%180 == 90 {
+			wantW, wantH = wantH, wantW
+		}
+		waitFor(t, 4*time.Second, "source resolution at rotation "+strconv.Itoa(deg), func() bool {
+			tt.Frame()
+			w, h := p.FrameSize()
+			return w == wantW && h == wantH
+		})
 	}
 	if err := p.SetPropertyString("video-rotate", "180"); err != nil {
 		t.Fatal(err)
