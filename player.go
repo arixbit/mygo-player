@@ -75,6 +75,7 @@ const (
 	propSpeed
 	propEOFReached
 	propPausedForCache
+	propSeeking
 	propVideoDW
 	propVideoDH
 	propVideoRotation
@@ -126,6 +127,7 @@ var observedProperties = []observedProp{
 	{propSpeed, "speed", mpv.FormatDouble},
 	{propEOFReached, "eof-reached", mpv.FormatFlag},
 	{propPausedForCache, "paused-for-cache", mpv.FormatFlag},
+	{propSeeking, "seeking", mpv.FormatFlag},
 	{propVideoDW, "video-params/dw", mpv.FormatInt64},
 	{propVideoDH, "video-params/dh", mpv.FormatInt64},
 	// The display dimensions above precede file metadata and user rotation.
@@ -217,6 +219,7 @@ type Player struct {
 	mu             sync.RWMutex
 	bridgeToken    string // guarded by mu; excluded from user-facing titles and track names
 	snap           Snapshot
+	snapGen        atomic.Uint64            // seqlock guarding snapPtr + posNano pair
 	snapPtr        atomic.Pointer[Snapshot] // lock-free RCU copy of snap
 	posNano        atomic.Int64             // atomic mirror of snap.Position (0-alloc time-pos updates)
 	fileLoaded     bool
@@ -532,20 +535,33 @@ func (p *Player) FramesRendered() uint64 {
 // publishSnapLocked publishes an immutable snapshot pointer for lock-free reads.
 // Caller must hold p.mu (or be in New before exposing p).
 func (p *Player) publishSnapLocked() {
+	p.snapGen.Add(1)
 	cp := p.snap
 	p.posNano.Store(int64(cp.Position))
 	p.snapPtr.Store(&cp)
+	p.snapGen.Add(1)
 }
 
 // loadSnap returns the latest immutable Snapshot without taking p.mu on the
 // steady-state path. Callers must NOT mutate the returned slices.
 func (p *Player) loadSnap() Snapshot {
-	if ptr := p.snapPtr.Load(); ptr != nil {
-		s := *ptr
-		s.Position = time.Duration(p.posNano.Load())
-		return s
+	for {
+		gen := p.snapGen.Load()
+		if gen&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		ptr := p.snapPtr.Load()
+		if ptr == nil {
+			return p.initSnap()
+		}
+		pos := time.Duration(p.posNano.Load())
+		if p.snapGen.Load() == gen {
+			s := *ptr
+			s.Position = pos
+			return s
+		}
 	}
-	return p.initSnap()
 }
 
 func (p *Player) initSnap() Snapshot {
@@ -741,6 +757,7 @@ func (p *Player) resetMediaLocked() {
 	p.snap.Duration = 0
 	p.snap.Seekable = false
 	p.snap.Buffering = false
+	p.snap.Seeking = false
 	p.snap.MediaTitle = ""
 	p.snap.VideoWidth = 0
 	p.snap.VideoHeight = 0
@@ -2024,6 +2041,7 @@ func (p *Player) eventLoop() {
 			p.snap.State = StateLoading
 			p.snap.Err = nil
 			p.snap.EOF = false
+			p.snap.Seeking = false
 			p.publishSnapLocked()
 			p.mu.Unlock()
 			p.cmdMu.Unlock()
@@ -2037,8 +2055,10 @@ func (p *Player) eventLoop() {
 			}
 			p.markVisualDirty()
 			p.statsMetaGen.Add(1)
+			seeking, seekingErr := p.client.GetPropertyFlag("seeking")
 			p.mu.Lock()
 			p.fileLoaded = true
+			p.snap.Seeking = seekingErr == nil && seeking
 			p.recomputeStateLocked()
 			p.publishSnapLocked()
 			p.mu.Unlock()
@@ -2047,13 +2067,19 @@ func (p *Player) eventLoop() {
 			p.refreshChapters()
 			p.refreshCacheRanges(true)
 			p.notifyUI()
-		case mpv.EventSeek, mpv.EventPlaybackRestart:
-			if runtime.GOOS == "ios" && ev.ID == mpv.EventSeek {
+		case mpv.EventSeek:
+			if runtime.GOOS == "ios" {
 				p.iosSeekQueued.Store(false)
 			}
 			p.markVisualDirty()
 			// Deliver the post-seek position without throttling.
 			p.posForce.Store(true)
+			p.syncSeeking()
+		case mpv.EventPlaybackRestart:
+			p.markVisualDirty()
+			// Deliver the post-seek position without throttling.
+			p.posForce.Store(true)
+			p.syncSeeking()
 		case mpv.EventEndFile:
 			p.handleEndFile(ev)
 		case mpv.EventVideoReconfig:
@@ -2081,7 +2107,7 @@ func (p *Player) eventLoop() {
 				watch = copyBackWatch{}
 			case mpv.EventPropertyChange:
 				switch ev.ReplyUserdata {
-				case propPause, propPausedForCache, propSpeed, propHWDecCurrent:
+				case propPause, propPausedForCache, propSeeking, propSpeed, propHWDecCurrent:
 					watch = copyBackWatch{}
 				case propTimePos:
 					watch.check(p, time.Now())
@@ -2120,6 +2146,7 @@ func (p *Player) handleEndFile(ev *mpv.Event) {
 	// report the same ending again when it is later stopped or replaced.
 	deliver := endErr != nil || !p.eofNotified
 	p.fileLoaded = false
+	p.snap.Seeking = false
 	switch reason {
 	case mpv.EndFileEOF:
 		p.snap.EOF = true
@@ -2148,7 +2175,31 @@ func durationFromSeconds(sec float64) time.Duration {
 	return time.Duration(math.Round(sec*1e6)) * time.Microsecond
 }
 
+func (p *Player) syncSeeking() {
+	seeking, err := p.client.GetPropertyFlag("seeking")
+	if err != nil {
+		seeking = false
+	}
+	p.mu.Lock()
+	if !p.fileLoaded {
+		seeking = false
+	}
+	changed := p.snap.Seeking != seeking
+	if changed {
+		p.snap.Seeking = seeking
+		p.publishSnapLocked()
+	}
+	p.mu.Unlock()
+	if changed {
+		p.notifyUI()
+	}
+}
+
 func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
+	if id == propSeeking {
+		p.syncSeeking()
+		return
+	}
 	if id == propPause {
 		// Open may have rolled back a rejected replacement, or SetHWDec
 		// may have restored a temporary pause. Sample the committed value
@@ -2261,6 +2312,7 @@ func (p *Player) handlePropertyChange(id uint64, ep *mpv.EventProperty) {
 			eof := *(*int32)(ep.Data) != 0
 			p.snap.EOF = eof
 			if eof {
+				p.snap.Seeking = false
 				// KeepOpen keeps the file loaded at EOF, so no END_FILE event
 				// fires: report the ending once via OnEndFile(nil).
 				if p.keepOpen && p.fileLoaded && !p.eofNotified {

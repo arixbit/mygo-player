@@ -17,7 +17,7 @@ type copyBackWatch struct {
 }
 
 func copyBackCandidate(s Snapshot, target string) bool {
-	return s.State == StatePlaying && s.Seekable && !s.Paused && !s.Buffering && !s.EOF &&
+	return s.State == StatePlaying && s.Seekable && !s.Paused && !s.Buffering && !s.Seeking && !s.EOF &&
 		s.Speed == 1 && s.CurrentHWDec == string(HWDecD3D11VACopy) &&
 		(s.VideoWidth == 3840 || s.VideoWidth == 4096) && s.VideoHeight == 2160 &&
 		target != "" && !strings.Contains(target, "://") &&

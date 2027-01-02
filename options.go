@@ -293,15 +293,19 @@ type OpenOptions struct {
 // reading in UI view functions without taking locks repeatedly.
 type Snapshot struct {
 	// SubtitleFontStatus reports iOS fallback font preparation for the current subtitles.
-	SubtitleFontStatus  SubtitleFontStatus
-	State               State
-	Position            time.Duration
-	Duration            time.Duration
-	Volume              float64
-	Muted               bool
-	Speed               float64
-	Paused              bool
-	Buffering           bool
+	SubtitleFontStatus SubtitleFontStatus
+	State              State
+	Position           time.Duration
+	Duration           time.Duration
+	Volume             float64
+	Muted              bool
+	Speed              float64
+	Paused             bool
+	Buffering          bool
+	// Seeking reports whether libmpv is resolving a seek before the target
+	// frame is decoded. Position may already reflect the pending target while
+	// Seeking is true.
+	Seeking             bool
 	EOF                 bool
 	VideoWidth          int
 	VideoHeight         int

@@ -882,3 +882,182 @@ func TestBug9ExampleUIThreadAndLabels(t *testing.T) {
 		}
 	}
 }
+
+func genHLSClip(t *testing.T, ffmpeg string, durSec, segSec int) string {
+	t.Helper()
+	dir := t.TempDir()
+	playlist := filepath.Join(dir, "index.m3u8")
+	gop := strconv.Itoa(24 * segSec)
+	cmd := exec.Command(ffmpeg,
+		"-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", fmt.Sprintf("color=c=blue:s=320x180:r=24:d=%d", durSec),
+		"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=440:duration=%d", durSec),
+		"-c:v", "libx264", "-pix_fmt", "yuv420p",
+		"-g", gop, "-keyint_min", gop, "-sc_threshold", "0",
+		"-c:a", "aac", "-b:a", "64k",
+		"-f", "hls",
+		"-hls_time", strconv.Itoa(segSec),
+		"-hls_list_size", "0",
+		"-hls_segment_filename", filepath.Join(dir, "seg%d.ts"),
+		playlist,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg generate HLS failed: %v\n%s", err, out)
+	}
+	return dir
+}
+
+func TestSnapshotSeekingTracksSlowHLSSeek(t *testing.T) {
+	ffmpeg := requireLibMPVAndFFmpeg(t)
+	hlsDir := genHLSClip(t, ffmpeg, 16, 4)
+	files := http.FileServer(http.FS(os.DirFS(hlsDir)))
+
+	for _, mode := range []string{"playing", "paused"} {
+		t.Run(mode, func(t *testing.T) {
+			seg3Requested := make(chan struct{})
+			releaseSeg3 := make(chan struct{})
+			var seg3Once sync.Once
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseSeg3) }) }
+			t.Cleanup(release)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "seg3.ts") {
+					seg3Once.Do(func() { close(seg3Requested) })
+					select {
+					case <-releaseSeg3:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				files.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+
+			var mu sync.Mutex
+			var recording atomic.Bool
+			var observed []Snapshot
+			var p *Player
+			p = newTestPlayer(t, Options{
+				ExtraOptions: map[string]string{
+					"demuxer-readahead-secs": "1",
+					"cache-secs":             "1",
+				},
+				OnStateChange: func() {
+					if !recording.Load() || p == nil {
+						return
+					}
+					s := p.Snapshot()
+					mu.Lock()
+					observed = append(observed, s)
+					mu.Unlock()
+				},
+			})
+
+			if err := p.Open(srv.URL + "/index.m3u8"); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			waitFor(t, 8*time.Second, "HLS playback ready", func() bool {
+				s := p.Snapshot()
+				return s.State == StatePlaying && s.Position >= 300*time.Millisecond && !s.Seeking
+			})
+			if mode == "paused" {
+				if err := p.Pause(); err != nil {
+					t.Fatalf("Pause: %v", err)
+				}
+				waitFor(t, 4*time.Second, "paused before seek", func() bool {
+					s := p.Snapshot()
+					return s.State == StatePaused && s.Paused && !s.Seeking
+				})
+			}
+
+			recording.Store(true)
+			if err := p.Seek(13 * time.Second); err != nil {
+				t.Fatalf("Seek: %v", err)
+			}
+			select {
+			case <-seg3Requested:
+			case <-time.After(8 * time.Second):
+				t.Fatal("timed out waiting for slow seg3.ts request")
+			}
+			waitFor(t, 4*time.Second, "target position reported while seeking", func() bool {
+				return p.Snapshot().Position >= 10*time.Second
+			})
+
+			// While segment 3 is still blocked, no snapshot may claim the seek landed.
+			cur := p.Snapshot()
+			if !cur.Seeking {
+				t.Fatalf("expected Seeking=true while seg3.ts is blocked, got %+v", cur)
+			}
+			mu.Lock()
+			for i, s := range observed {
+				if s.Position >= 10*time.Second && !s.Seeking {
+					mu.Unlock()
+					t.Fatalf("observed[%d] reported landed target while seg3.ts was blocked: pos=%v state=%v seeking=%t buffering=%t",
+						i, s.Position, s.State, s.Seeking, s.Buffering)
+				}
+			}
+			beforeRelease := len(observed)
+			mu.Unlock()
+
+			release()
+			waitFor(t, 8*time.Second, "seek completed after seg3.ts released", func() bool {
+				s := p.Snapshot()
+				if s.Seeking || s.Position < 10*time.Second {
+					return false
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				for _, ev := range observed[beforeRelease:] {
+					if !ev.Seeking && ev.Position >= 10*time.Second {
+						return true
+					}
+				}
+				return false
+			})
+		})
+	}
+}
+
+func TestSnapshotSeekingClearsOnFastLocalSeek(t *testing.T) {
+	ffmpeg := requireLibMPVAndFFmpeg(t)
+	clip := genClip(t, ffmpeg, "seek.mkv", clipSpec{dur: 8})
+	p := newTestPlayer(t, Options{})
+	if err := p.Open(clip); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	waitFor(t, 8*time.Second, "local clip playing", func() bool {
+		s := p.Snapshot()
+		return s.State == StatePlaying && !s.Seeking
+	})
+
+	if err := p.Seek(5 * time.Second); err != nil {
+		t.Fatalf("Seek forward: %v", err)
+	}
+	waitFor(t, 4*time.Second, "forward seek settled", func() bool {
+		s := p.Snapshot()
+		return !s.Seeking && s.Position >= 4*time.Second
+	})
+
+	if err := p.Seek(1 * time.Second); err != nil {
+		t.Fatalf("Seek backward: %v", err)
+	}
+	waitFor(t, 4*time.Second, "backward seek settled", func() bool {
+		s := p.Snapshot()
+		return !s.Seeking && s.Position <= 2*time.Second
+	})
+
+	if err := p.Pause(); err != nil {
+		t.Fatalf("Pause: %v", err)
+	}
+	waitFor(t, 4*time.Second, "paused", func() bool {
+		return p.Snapshot().State == StatePaused
+	})
+	if err := p.Seek(6 * time.Second); err != nil {
+		t.Fatalf("Paused seek: %v", err)
+	}
+	waitFor(t, 4*time.Second, "paused seek settled", func() bool {
+		s := p.Snapshot()
+		return !s.Seeking && s.Position >= 5*time.Second
+	})
+}
